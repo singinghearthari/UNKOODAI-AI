@@ -1,0 +1,14 @@
+{
+  "id": "lab_sample_2",
+  "title": "Sample 2: 6-Month Blood Biomarker Panel",
+  "subtitle": "HbA1c improving, LDL cholesterol rising anomaly, TSH normalized",
+  "image_url": "/samples/lab_report_sample.png",
+  "doc_type": "LAB_REPORT",
+  "patient_name": "Meenakshi Sundaram (Demo)",
+  "vault_id": "demo-family-vault",
+  "expected_highlights": [
+    "HbA1c: 8.4% -> 7.9% -> 7.4% (Improving, still above 5.6%)",
+    "LDL Cholesterol Anomaly: 118 -> 129 -> 142 mg/dL (Worsening trend)",
+    "TSH Normalized: 5.9 -> 4.8 -> 3.4 mIU/L"
+  ]
+}

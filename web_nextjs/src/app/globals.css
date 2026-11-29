@@ -1,0 +1,34 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #f8fafc;
+  --ink-primary: #0f172a;
+}
+
+body {
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family:
+    "Inter",
+    "Noto Sans Tamil",
+    "Latha",
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+}

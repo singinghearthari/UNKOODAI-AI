@@ -1,0 +1,35 @@
+name: unkooda_ai
+description: "UNKOODA AI — Bilingual (Tamil & English) real-time prescription guardian & emergency pass."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.11.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  provider: ^6.1.2
+  http: ^1.2.2
+  web_socket_channel: ^3.0.1
+  camera: ^0.11.0
+  image_picker: ^1.1.2
+  record: ^6.0.0
+  just_audio: ^0.10.0
+  flutter_tts: ^4.2.0
+  firebase_core: ^3.12.1
+  firebase_auth: ^5.5.1
+  cloud_firestore: ^5.6.5
+  shared_preferences: ^2.5.2
+  qr_flutter: ^4.1.0
+  flutter_local_notifications: ^19.0.0
+  timezone: ^0.10.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

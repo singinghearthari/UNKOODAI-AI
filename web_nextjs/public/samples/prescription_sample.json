@@ -1,0 +1,14 @@
+{
+  "id": "rx_sample_1",
+  "title": "Sample 1: Diabetic + BP + Iron Prescription",
+  "subtitle": "Triggers filter-coffee iron guard & 85.8% Jan Aushadhi savings",
+  "image_url": "/samples/prescription_sample.png",
+  "doc_type": "PRESCRIPTION",
+  "patient_name": "Meenakshi Sundaram (Demo)",
+  "vault_id": "demo-family-vault",
+  "expected_highlights": [
+    "South Indian Diet Guard: Space Orofer-XT 2h away from filter coffee & milk",
+    "Telma 40 Potassium Advisory: Moderate tender coconut water & banana intake",
+    "Jan Aushadhi Savings: INR 1,180/month (85.8% cost reduction)"
+  ]
+}

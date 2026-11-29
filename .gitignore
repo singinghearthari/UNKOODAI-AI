@@ -1,0 +1,100 @@
+# ==============================================================================
+# UNKOODA AI — Strict Root .gitignore
+# Prevents secrets, local environments, and build artifacts from entering Git.
+# ==============================================================================
+
+# Environment & Secrets (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+!**/.env.example
+.env.local
+.env.*.local
+*firebase-adminsdk*.json
+*service-account*.json
+serviceAccountKey*.json
+google-services.json
+GoogleService-Info.plist
+firebase-app-check*.json
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+secrets/
+
+# Python / FastAPI / Google ADK
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+
+# Node.js / Next.js
+node_modules/
+.next/
+out/
+.vercel/
+*.tsbuildinfo
+next-env.d.ts
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Flutter / Dart / Mobile Build Artifacts
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+build/
+**/build/
+mobile_flutter/ios/Pods/
+mobile_flutter/ios/.symlinks/
+mobile_flutter/android/.gradle/
+mobile_flutter/android/local.properties
+mobile_flutter/android/key.properties
+*.apk
+*.aab
+*.ipa
+*.app
+*.dSYM
+*.dSYM.zip
+
+# Binary & Compiled Artifacts
+*.so
+*.dylib
+*.dll
+*.exe
+*.o
+*.a
+*.class
+*.dex
+*.jar
+*.war
+*.ear
+*.wasm
+*.bin
+
+# Firebase CLI & Emulators
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+hub-debug.log*
+
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.log

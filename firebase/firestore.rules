@@ -1,0 +1,60 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isVaultMember(familyVaultId) {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/vaults/$(familyVaultId))
+        && get(/databases/$(database)/documents/vaults/$(familyVaultId)).data.member_uids is list
+        && request.auth.uid in get(/databases/$(database)/documents/vaults/$(familyVaultId)).data.member_uids;
+    }
+
+    function hasValidEmergencyToken(familyVaultId) {
+      return isAuthenticated()
+        && resource.data.public_token is string
+        && resource.data.public_token.size() >= 16
+        && (
+          !('vault_id' in request.auth.token)
+          || request.auth.token.vault_id == familyVaultId
+        )
+        && (
+          ('public_token' in request.auth.token && request.auth.token.public_token == resource.data.public_token)
+          || ('emergency_token' in request.auth.token && request.auth.token.emergency_token == resource.data.public_token)
+        );
+    }
+
+    // Family Vault root document: vaults/{family_vault_id}
+    match /vaults/{family_vault_id} {
+      allow read: if isVaultMember(family_vault_id);
+      allow create: if isAuthenticated()
+        && request.resource.data.member_uids is list
+        && request.auth.uid in request.resource.data.member_uids;
+      allow update: if isVaultMember(family_vault_id)
+        && request.resource.data.member_uids is list
+        && request.auth.uid in request.resource.data.member_uids;
+      allow delete: if isVaultMember(family_vault_id);
+
+      // Emergency Medical QR Pass: read-only via matching signed token claim or full vault membership
+      match /emergency_pass/public_card {
+        allow get: if isVaultMember(family_vault_id) || hasValidEmergencyToken(family_vault_id);
+        allow list: if false;
+        allow write: if isVaultMember(family_vault_id);
+      }
+
+      // All vault subcollections & documents scoped strictly to vault member_uids
+      match /{document=**} {
+        allow read, write: if isVaultMember(family_vault_id);
+      }
+    }
+
+    // Default deny outside vaults/{family_vault_id}
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
