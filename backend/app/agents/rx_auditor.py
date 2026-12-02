@@ -363,15 +363,23 @@ def parse_rx_audit_output(
     raw: Any,
     active_medications: list[MedicineItem | str] | None = None,
     severe_allergies: list[str] | None = None,
+    *,
+    strict: bool = False,
 ) -> RxAuditOutput:
     """Validate raw ADK output into RxAuditOutput and enforce deterministic safety guards."""
     if isinstance(raw, RxAuditOutput):
         parsed = raw
     elif isinstance(raw, str):
+        if strict and not raw.strip():
+            raise ValueError("rx_auditor returned empty output.")
         cleaned = _strip_markdown_fences(raw)
+        if strict and cleaned == "{}" and "{" not in raw:
+            raise ValueError("rx_auditor returned non-JSON text instead of RxAuditOutput.")
         parsed = RxAuditOutput.model_validate_json(cleaned)
     elif isinstance(raw, dict):
         parsed = RxAuditOutput.model_validate(raw)
+    elif strict:
+        raise ValueError("rx_auditor produced no structured output.")
     else:
         parsed = RxAuditOutput()
 

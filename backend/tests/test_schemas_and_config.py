@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from app.config import Settings
+from app.config import ROOT_ENV_PATH, Settings
 from app.schemas import (
     CLINICAL_SAFETY_DISCLAIMER,
     BiomarkerPoint,
@@ -35,6 +35,42 @@ def test_settings_parses_cors_and_flags(tmp_path: Path) -> None:
     ]
     assert cfg.gemini_text_model
     assert cfg.gemini_live_model
+    assert cfg.demo_mode is False
+    assert ROOT_ENV_PATH == Path(__file__).resolve().parents[2] / ".env"
+
+
+def test_settings_resolves_root_env_aliases(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "GOOGLE_API_KEY=alias-key-456",
+                "GEMINI_MODEL_FAST=gemini-3.5-flash",
+                "GEMINI_MODEL_LIVE=gemini-3.5-flash-live",
+                "CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000",
+                "DEMO_MODE=false",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = Settings(_env_file=str(env_file))
+    assert cfg.has_google_api_key is True
+    assert cfg.gemini_text_model == "gemini-3.5-flash"
+    assert cfg.gemini_live_model == "gemini-3.5-flash-live"
+    assert cfg.demo_mode is False
+    assert cfg.cors_origins_list == [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+
+
+def test_settings_validate_startup_logs_warning_when_key_missing(caplog) -> None:  # noqa: ANN001
+    cfg = Settings(_env_file=None, google_api_key="")
+    with caplog.at_level("WARNING"):
+        ok = cfg.validate_startup()
+    assert ok is False
+    assert any("GOOGLE_API_KEY is missing" in rec.message for rec in caplog.records)
 
 
 def test_schemas_enforce_clinical_safety_disclaimer() -> None:
@@ -56,8 +92,14 @@ def test_schemas_enforce_clinical_safety_disclaimer() -> None:
     assert brief.disclaimer == CLINICAL_SAFETY_DISCLAIMER
 
 
-def test_firestore_sync_in_memory_fallback_roundtrip() -> None:
-    cfg = Settings(_env_file=None, google_api_key="", firebase_service_account_path="")
+def test_firestore_sync_persistent_json_roundtrip(tmp_path: Path) -> None:
+    store_file = tmp_path / "vaults.json"
+    cfg = Settings(
+        _env_file=None,
+        google_api_key="",
+        firebase_service_account_path="",
+        local_vault_store_path=str(store_file),
+    )
     sync = FirestoreSyncService(settings=cfg)
     assert sync.is_mock_mode is True
 
@@ -112,8 +154,16 @@ def test_firestore_sync_in_memory_fallback_roundtrip() -> None:
         doctor_brief_en="# Clinical Brief",
     )
     sync.save_audit_result(audit)
+    assert store_file.is_file()
 
-    ctx = sync.get_vault_context("vault-erode-test")
+    # Re-create service pointing to the same JSON store to verify disk persistence
+    reloaded = FirestoreSyncService(settings=cfg)
+    snapshot = reloaded.get_vault_state("vault-erode-test")
+    assert snapshot["storage_mode"] == "local_json"
+    assert len(snapshot["prescriptions"]) == 1
+    assert snapshot["profile"]["patient_name"] == "Lakshmi Narayanan"
+
+    ctx = reloaded.get_vault_context("vault-erode-test")
     assert ctx["severe_allergies"] == ["Penicillin"]
     assert any(m.brand_name == "Telma 40" for m in ctx["active_medications"])
     assert len(ctx["biomarker_history"]) == 1

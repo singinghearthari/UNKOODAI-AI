@@ -176,6 +176,8 @@ class PrescriptionAuditResult(UnkoodaBaseModel):
     doctor_brief_en: str
     patient_questions_en: list[str] = Field(default_factory=list)
     patient_questions_ta: list[str] = Field(default_factory=list)
+    duration_ms: int = Field(default=0, ge=0)
+    agent_timings: dict[str, int] = Field(default_factory=dict)
     disclaimer: str = CLINICAL_SAFETY_DISCLAIMER
 
 
@@ -187,6 +189,8 @@ class LiveTriageMessage(UnkoodaBaseModel):
     timestamp: str
     direction: MessageDirection
     message_type: LiveTriageMessageType
+    type: str | None = None
+    state: str | None = None
     language: LanguageCode = "ta"
     text: str | None = None
     audio_base64: str | None = None

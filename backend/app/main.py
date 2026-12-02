@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -25,7 +26,12 @@ from pydantic import BaseModel, Field
 
 from app.agents.analytics import compute_biomarker_trends
 from app.agents.live_triage import LiveTriageRelay
-from app.agents.orchestrator import PipelineTimeoutError, run_analysis_pipeline
+from app.agents.orchestrator import (
+    PipelineConfigurationError,
+    PipelineExecutionError,
+    PipelineTimeoutError,
+    run_analysis_pipeline,
+)
 from app.agents.rx_auditor import deduplicate_alerts
 from app.agents.vernacular import build_doctor_brief_document
 from app.config import Settings, get_settings
@@ -35,6 +41,7 @@ from app.schemas import (
     DocumentSourceType,
     EmergencyProfile,
     LanguageCode,
+    LiveTriageMessage,
     MedicineItem,
     PrescriptionAuditResult,
     SafetyAlert,
@@ -57,21 +64,34 @@ class DoctorBriefRequest(BaseModel):
     preferred_lang: LanguageCode = Field(default="ta")
 
 
+class LiveTriageFrameRequest(BaseModel):
+    """HTTP fallback request payload for single-frame/text camera triage."""
+
+    vault_id: str = Field(default="demo-family-vault")
+    language: LanguageCode = Field(default="ta")
+    image_base64: str | None = None
+    mime_type: str | None = "image/jpeg"
+    text: str | None = None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Initialize settings and seed local demo vault when Firestore credentials are absent."""
+    """Initialize settings, validate startup key, and seed demo vault only if DEMO_MODE=true."""
     settings_fn = app.dependency_overrides.get(get_settings, get_settings)
     sync_fn = app.dependency_overrides.get(
         get_firestore_sync_service, get_firestore_sync_service
     )
     settings = settings_fn()
+    settings.validate_startup()
     sync_service = sync_fn()
-    if sync_service.is_mock_mode:
+    if settings.demo_mode and sync_service.is_mock_mode:
         sync_service.seed_demo_vault(settings.default_vault_id)
     logger.info(
-        "UNKOODA AI backend started (env=%s, gemini_key=%s, firestore_mock=%s)",
+        "UNKOODA AI backend started (env=%s, demo_mode=%s, gemini_key=%s, gemini_model=%s, local_json=%s)",
         settings.app_env,
+        settings.demo_mode,
         settings.has_google_api_key,
+        settings.gemini_text_model,
         sync_service.is_mock_mode,
     )
     yield
@@ -125,8 +145,11 @@ def create_app() -> FastAPI:
             "status": "ok",
             "service": "unkooda-ai-backend",
             "agents": ["rx_auditor", "analytics", "vernacular", "live_triage"],
+            "demo_mode": cfg.demo_mode,
             "gemini_configured": cfg.has_google_api_key,
-            "firestore_mode": "mock" if sync_service.is_mock_mode else "cloud_firestore",
+            "gemini_model": cfg.gemini_text_model,
+            "gemini_live_model": cfg.gemini_live_model,
+            "firestore_mode": "local_json" if sync_service.is_mock_mode else "cloud_firestore",
             "max_upload_mb": round(cfg.max_upload_size_bytes / (1024 * 1024), 1),
             "disclaimer": CLINICAL_SAFETY_DISCLAIMER,
         }
@@ -138,7 +161,7 @@ def create_app() -> FastAPI:
         doc_type: DocumentSourceType = Form("PRESCRIPTION"),
         vault_id: str = Form("demo-family-vault"),
         lang: LanguageCode = Form("ta"),
-        demo_mode: bool = Form(False),
+        demo_mode: bool | None = Form(None),
         cfg: Settings = Depends(get_settings),
         sync_service: FirestoreSyncService = Depends(get_firestore_sync_service),
     ) -> PrescriptionAuditResult:
@@ -162,13 +185,31 @@ def create_app() -> FastAPI:
                 settings=cfg,
                 demo_mode=demo_mode,
             )
+        except PipelineConfigurationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=str(exc),
+            ) from exc
         except PipelineTimeoutError as exc:
             raise HTTPException(
                 status_code=504,
-                detail=(
-                    f"{exc} Try again or toggle Demo Mode in the header. "
-                    "(பகுப்பாய்வு நேரம் முடிந்தது; மீண்டும் முயற்சிக்கவும்.)"
-                ),
+                detail=f"{exc} (பகுப்பாய்வு நேரம் முடிந்தது; மீண்டும் முயற்சிக்கவும்.)",
+            ) from exc
+        except PipelineExecutionError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=str(exc),
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Gemini response validation failed: {exc}",
+            ) from exc
+        except Exception as exc:
+            logger.exception("Unexpected error during /api/v1/analyze")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Gemini pipeline error: {exc}",
             ) from exc
 
     @app.post("/api/v1/analyze/stream")
@@ -178,7 +219,7 @@ def create_app() -> FastAPI:
         doc_type: DocumentSourceType = Form("PRESCRIPTION"),
         vault_id: str = Form("demo-family-vault"),
         lang: LanguageCode = Form("ta"),
-        demo_mode: bool = Form(False),
+        demo_mode: bool | None = Form(None),
         cfg: Settings = Depends(get_settings),
         sync_service: FirestoreSyncService = Depends(get_firestore_sync_service),
     ) -> StreamingResponse:
@@ -189,6 +230,14 @@ def create_app() -> FastAPI:
             filename=file.filename,
             max_bytes=cfg.max_upload_size_bytes,
         )
+        if not cfg.demo_mode and not cfg.has_google_api_key:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "GOOGLE_API_KEY is missing in root .env and DEMO_MODE is false. "
+                    "Set a valid GOOGLE_API_KEY before running live document analysis."
+                ),
+            )
         filename = file.filename or "upload.jpg"
 
         async def event_generator() -> AsyncIterator[str]:
@@ -255,6 +304,15 @@ def create_app() -> FastAPI:
 
         return StreamingResponse(event_generator(), media_type="text/event-stream")
 
+    @app.get("/api/v1/vault/{vault_id}")
+    async def get_vault_state_endpoint(
+        vault_id: str,
+        days: int = Query(default=180, ge=1, le=3650),
+        _rate_ok: None = Depends(enforce_rate_limit),
+        sync_service: FirestoreSyncService = Depends(get_firestore_sync_service),
+    ) -> dict[str, Any]:
+        return sync_service.get_vault_state(vault_id, days=days)
+
     @app.get("/api/v1/vault/{vault_id}/prescriptions", response_model=list[PrescriptionAuditResult])
     async def list_vault_prescriptions(
         vault_id: str,
@@ -310,6 +368,38 @@ def create_app() -> FastAPI:
         sync_service: FirestoreSyncService = Depends(get_firestore_sync_service),
     ) -> EmergencyProfile:
         return sync_service.upsert_emergency_profile(profile)
+
+    @app.post("/api/v1/live-triage/frame", response_model=LiveTriageMessage)
+    async def live_triage_frame_http(
+        payload: LiveTriageFrameRequest,
+        _rate_ok: None = Depends(enforce_rate_limit),
+        cfg: Settings = Depends(get_settings),
+        sync_service: FirestoreSyncService = Depends(get_firestore_sync_service),
+    ) -> LiveTriageMessage:
+        if not cfg.has_google_api_key and not cfg.demo_mode:
+            raise HTTPException(
+                status_code=422,
+                detail="GOOGLE_API_KEY is not configured in root .env and DEMO_MODE is false.",
+            )
+        img_bytes = (
+            base64.b64decode(payload.image_base64)
+            if payload.image_base64
+            else None
+        )
+        relay = LiveTriageRelay(settings=cfg, sync_service=sync_service)
+        try:
+            return await relay.evaluate_single_frame(
+                vault_id=payload.vault_id,
+                language=payload.language,
+                image_bytes=img_bytes,
+                mime_type=payload.mime_type or "image/jpeg",
+                text_query=payload.text,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("HTTP live triage frame fallback failed")
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.websocket("/ws/v1/live-triage")
     async def live_triage_ws(

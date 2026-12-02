@@ -1,9 +1,8 @@
 import type { Metadata } from "next";
 
 import "./globals.css";
+import { AppShell } from "@/components/AppShell";
 import { ClinicalErrorBoundary } from "@/components/ClinicalErrorBoundary";
-import { Navbar } from "@/components/Navbar";
-import { SafetyDisclaimerFooter } from "@/components/SafetyDisclaimerFooter";
 import { VaultProvider } from "@/components/VaultProvider";
 
 export const metadata: Metadata = {
@@ -19,15 +18,13 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+      <body className="min-h-screen bg-slate-50 text-slate-900">
         <VaultProvider>
-          <Navbar />
-          <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
+          <AppShell>
             <ClinicalErrorBoundary sectionName="UNKOODA AI Portal">
               {children}
             </ClinicalErrorBoundary>
-          </main>
-          <SafetyDisclaimerFooter />
+          </AppShell>
         </VaultProvider>
       </body>
     </html>

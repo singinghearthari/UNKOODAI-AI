@@ -13,54 +13,54 @@ import {
 
 import { ClinicalErrorBoundary } from "@/components/ClinicalErrorBoundary";
 import { UnkoodaLogo } from "@/components/UnkoodaLogo";
-import { fetchEmergencyCard } from "@/lib/api";
-import { readLocalEmergencyProfile } from "@/lib/firebase";
-import { DEFAULT_DEMO_EMERGENCY_PROFILE } from "@/lib/samples";
+import { BilingualApiError, fetchEmergencyCard } from "@/lib/api";
 import type { EmergencyProfile } from "@/types/unkooda";
 
 export default function PublicEmergencyPassPage() {
   const params = useParams<{ token: string }>();
-  const token = decodeURIComponent(params.token || "unkooda-demo-emergency-token");
+  const token = decodeURIComponent(params.token || "");
 
-  const [profile, setProfile] = useState<EmergencyProfile | null>(() =>
-    token === DEFAULT_DEMO_EMERGENCY_PROFILE.public_token
-      ? DEFAULT_DEMO_EMERGENCY_PROFILE
-      : null
-  );
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(
-    token !== DEFAULT_DEMO_EMERGENCY_PROFILE.public_token
-  );
+  const [profile, setProfile] = useState<EmergencyProfile | null>(null);
+  const [fetchError, setFetchError] = useState("");
+  const [resolvedToken, setResolvedToken] = useState("");
+
+  const invalidToken = !token || token === "unregistered";
+  const loading = !invalidToken && resolvedToken !== token;
+  const error = invalidToken
+    ? "No emergency pass token was provided."
+    : fetchError;
 
   useEffect(() => {
+    if (invalidToken) {
+      return;
+    }
+
     let active = true;
     fetchEmergencyCard(token)
       .then((remote) => {
         if (active) {
           setProfile(remote);
-          setError("");
-          setLoading(false);
+          setFetchError("");
+          setResolvedToken(token);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!active) return;
-        const local = readLocalEmergencyProfile("demo-family-vault");
-        if (
-          local.public_token === token ||
-          token === DEFAULT_DEMO_EMERGENCY_PROFILE.public_token
-        ) {
-          setProfile(local);
-          setError("");
-        } else {
-          setError("No emergency pass matched this verification token.");
-        }
-        setLoading(false);
+        setProfile(null);
+        setFetchError(
+          err instanceof BilingualApiError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : "Failed to load emergency pass from backend."
+        );
+        setResolvedToken(token);
       });
 
     return () => {
       active = false;
     };
-  }, [token]);
+  }, [token, invalidToken]);
 
   return (
     <ClinicalErrorBoundary sectionName="Emergency Medical ID">

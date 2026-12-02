@@ -32,7 +32,6 @@ export function Navbar() {
     preferredLang,
     setPreferredLang,
     demoMode,
-    toggleDemoMode,
     user,
     firebaseReady,
     emergencyProfile,
@@ -77,8 +76,7 @@ export function Navbar() {
     }
   };
 
-  const emergencyToken =
-    emergencyProfile.public_token || "unkooda-demo-emergency-token";
+  const emergencyToken = emergencyProfile?.public_token || "";
 
   return (
     <>
@@ -121,13 +119,15 @@ export function Navbar() {
                   </Link>
                 );
               })}
-              <Link
-                href={`/emergency/${encodeURIComponent(emergencyToken)}`}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50"
-              >
-                <QrCode className="h-3.5 w-3.5" />
-                Emergency ID
-              </Link>
+              {emergencyToken && (
+                <Link
+                  href={`/emergency/${encodeURIComponent(emergencyToken)}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+                >
+                  <QrCode className="h-3.5 w-3.5" />
+                  Emergency ID
+                </Link>
+              )}
             </nav>
           </div>
 
@@ -171,29 +171,14 @@ export function Navbar() {
               </button>
             )}
 
-            {/* Live Gemini vs. Deterministic Demo Mode Toggle */}
-            <button
-              type="button"
-              onClick={toggleDemoMode}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
-                demoMode
-                  ? "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
-                  : "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
-              }`}
-              title={
-                demoMode
-                  ? "Deterministic Demo Mode active (uses sample fixtures). Click to return to Live Gemini API mode."
-                  : "Live Gemini ADK mode active (default). Click to switch to deterministic Demo Mode."
-              }
-              aria-label="Toggle Demo Mode"
+            {/* Live Gemini API Mode Indicator */}
+            <div
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-900"
+              title="Live Gemini ADK pipeline enabled (NEXT_PUBLIC_DEMO_MODE=false)"
             >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  demoMode ? "bg-amber-500" : "bg-emerald-500"
-                }`}
-              />
+              <span className="h-2 w-2 rounded-full bg-emerald-500" />
               <span>{demoMode ? "Demo Mode" : "Live Gemini"}</span>
-            </button>
+            </div>
 
             {/* Tamil / English Language Toggle */}
             <button

@@ -7,20 +7,20 @@ import { BiomarkerTrendChart } from "@/components/BiomarkerTrendChart";
 import { ClinicalErrorBoundary } from "@/components/ClinicalErrorBoundary";
 import { SavingsChart } from "@/components/SavingsChart";
 import { useVault } from "@/components/VaultProvider";
-import { DEMO_LAB_RESULT, DEMO_RX_RESULT } from "@/lib/samples";
 
 export default function AnalyticsPage() {
-  const { audits, activeAudit, vaultId } = useVault();
+  const { audits, activeAudit, vaultId, preferredLang, vaultSyncError } =
+    useVault();
 
   const savingsSource =
-    activeAudit.generic_savings.length > 0
+    (activeAudit && activeAudit.generic_savings.length > 0
       ? activeAudit
-      : audits.find((a) => a.generic_savings.length > 0) ?? DEMO_RX_RESULT;
+      : audits.find((a) => a.generic_savings.length > 0)) ?? null;
 
   const trendsSource =
-    activeAudit.biomarker_trends.length > 0
+    (activeAudit && activeAudit.biomarker_trends.length > 0
       ? activeAudit
-      : audits.find((a) => a.biomarker_trends.length > 0) ?? DEMO_LAB_RESULT;
+      : audits.find((a) => a.biomarker_trends.length > 0)) ?? null;
 
   return (
     <ClinicalErrorBoundary sectionName="Savings & Biomarker Analytics">
@@ -35,8 +35,8 @@ export default function AnalyticsPage() {
               Jan Aushadhi Savings &amp; Lab Biomarker Trends
             </h1>
             <p className="text-xs text-slate-500">
-              Vault: <code>{vaultId}</code> · Showing latest prescription
-              savings &amp; longitudinal blood panel trajectories
+              Vault: <code>{vaultId}</code> · Showing live persisted
+              prescription savings &amp; longitudinal blood panel trajectories
             </p>
           </div>
 
@@ -49,12 +49,26 @@ export default function AnalyticsPage() {
           </Link>
         </div>
 
+        {vaultSyncError && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-300 bg-rose-50 p-4 text-xs text-rose-950"
+          >
+            <div className="font-bold">
+              {preferredLang === "ta" ? vaultSyncError.ta : vaultSyncError.en}
+            </div>
+            <div className="mt-0.5 text-[11px] text-rose-800">
+              {preferredLang === "ta" ? vaultSyncError.en : vaultSyncError.ta}
+            </div>
+          </div>
+        )}
+
         <SavingsChart
-          comparisons={savingsSource.generic_savings}
-          totalMonthlySavingsInr={savingsSource.total_monthly_savings_inr}
+          comparisons={savingsSource?.generic_savings ?? []}
+          totalMonthlySavingsInr={savingsSource?.total_monthly_savings_inr ?? 0}
         />
 
-        <BiomarkerTrendChart trends={trendsSource.biomarker_trends} />
+        <BiomarkerTrendChart trends={trendsSource?.biomarker_trends ?? []} />
       </div>
     </ClinicalErrorBoundary>
   );

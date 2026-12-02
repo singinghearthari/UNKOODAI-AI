@@ -158,6 +158,8 @@ export interface PrescriptionAuditResult {
   doctor_brief_en: string;
   patient_questions_en: string[];
   patient_questions_ta: string[];
+  duration_ms?: number;
+  agent_timings?: Record<string, number>;
   disclaimer: string;
 }
 
@@ -167,6 +169,8 @@ export interface LiveTriageMessage {
   timestamp: string;
   direction: MessageDirection;
   message_type: LiveTriageMessageType;
+  type?: string | null;
+  state?: string | null;
   language: LanguageCode;
   text?: string | null;
   audio_base64?: string | null;

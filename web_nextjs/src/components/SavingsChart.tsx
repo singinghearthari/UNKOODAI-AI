@@ -19,6 +19,44 @@ interface SavingsChartProps {
   totalMonthlySavingsInr: number;
 }
 
+interface CustomTooltipProps {
+  active?: boolean;
+  label?: string;
+  payload?: Array<{
+    name?: string;
+    value?: number;
+    color?: string;
+    payload?: { savingsPercent?: number };
+  }>;
+}
+
+function ClinicalSavingsTooltip({ active, payload, label }: CustomTooltipProps) {
+  if (!active || !payload || payload.length === 0) return null;
+  const pct = payload[0]?.payload?.savingsPercent;
+
+  return (
+    <div className="rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2.5 text-xs text-white shadow-lg">
+      <div className="mb-1.5 font-bold text-teal-300">{label}</div>
+      {payload.map((entry) => (
+        <div
+          key={entry.name}
+          className="flex items-center justify-between gap-4 py-0.5 tabular-nums"
+        >
+          <span className="text-slate-300">{entry.name}:</span>
+          <span className="font-bold">
+            ₹{Number(entry.value ?? 0).toFixed(0)} / mo
+          </span>
+        </div>
+      ))}
+      {typeof pct === "number" && (
+        <div className="mt-1.5 border-t border-slate-700 pt-1 text-[11px] font-bold text-emerald-400">
+          Saves {pct.toFixed(1)}% with Jan Aushadhi
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function SavingsChart({
   comparisons,
   totalMonthlySavingsInr,
@@ -41,10 +79,10 @@ export function SavingsChart({
   }));
 
   return (
-    <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
       <div className="mb-4 flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h2 className="text-base font-semibold text-slate-900">
+          <h2 className="text-base font-bold text-slate-900">
             Branded vs. Jan Aushadhi Generic Cost Comparison
           </h2>
           <p className="text-xs text-slate-500">
@@ -53,23 +91,23 @@ export function SavingsChart({
         </div>
 
         <div className="flex flex-wrap gap-3">
-          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-right">
-            <div className="text-[11px] font-medium text-emerald-800">
+          <div className="rounded-xl border border-emerald-200 bg-gradient-to-br from-emerald-50 to-teal-50 px-3.5 py-2 text-right">
+            <div className="text-[11px] font-bold text-emerald-800">
               Monthly Savings
             </div>
-            <div className="flex items-center justify-end gap-0.5 text-lg font-bold tabular-nums text-emerald-900">
+            <div className="flex items-center justify-end gap-0.5 text-lg font-extrabold tabular-nums text-emerald-950">
               <IndianRupee className="h-4 w-4" />
               {totalMonthlySavingsInr.toLocaleString("en-IN")}
-              <span className="ml-1 text-xs font-semibold text-emerald-700">
+              <span className="ml-1 text-xs font-bold text-emerald-700">
                 ({overallPercent}%)
               </span>
             </div>
           </div>
-          <div className="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-right">
-            <div className="text-[11px] font-medium text-teal-800">
+          <div className="rounded-xl border border-teal-200 bg-teal-50/80 px-3.5 py-2 text-right">
+            <div className="text-[11px] font-bold text-teal-800">
               Projected Annual Savings
             </div>
-            <div className="flex items-center justify-end gap-0.5 text-lg font-bold tabular-nums text-teal-900">
+            <div className="flex items-center justify-end gap-0.5 text-lg font-extrabold tabular-nums text-teal-950">
               <IndianRupee className="h-4 w-4" />
               {annualSavings.toLocaleString("en-IN")}
             </div>
@@ -78,8 +116,8 @@ export function SavingsChart({
       </div>
 
       {chartData.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-8 text-center text-sm text-slate-500">
-          Upload or select Sample 1 (Prescription) to inspect Jan Aushadhi savings.
+        <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-8 text-center text-sm text-slate-500">
+          Upload a prescription to analyze live Jan Aushadhi cost comparisons.
         </div>
       ) : (
         <>
@@ -89,31 +127,36 @@ export function SavingsChart({
                 data={chartData}
                 margin={{ top: 10, right: 16, left: 0, bottom: 10 }}
               >
+                <defs>
+                  <linearGradient id="brandedBarGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#64748B" stopOpacity={0.95} />
+                    <stop offset="100%" stopColor="#CBD5E1" stopOpacity={0.8} />
+                  </linearGradient>
+                  <linearGradient id="genericBarGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#0D9488" stopOpacity={1} />
+                    <stop offset="100%" stopColor="#2DD4BF" stopOpacity={0.85} />
+                  </linearGradient>
+                </defs>
                 <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
                 <XAxis
                   dataKey="name"
-                  tick={{ fontSize: 12, fill: "#334155" }}
+                  tick={{ fontSize: 12, fill: "#334155", fontWeight: 600 }}
                 />
                 <YAxis
                   tick={{ fontSize: 12, fill: "#334155" }}
                   tickFormatter={(v) => `₹${v}`}
                 />
-                <Tooltip
-                  formatter={(value, name) => [
-                    `₹${Number(value ?? 0).toFixed(0)} / month`,
-                    String(name ?? ""),
-                  ]}
-                />
+                <Tooltip content={<ClinicalSavingsTooltip />} />
                 <Legend />
                 <Bar
                   dataKey="Branded"
-                  fill="#94A3B8"
-                  radius={[6, 6, 0, 0]}
+                  fill="url(#brandedBarGrad)"
+                  radius={[8, 8, 0, 0]}
                 />
                 <Bar
                   dataKey="Jan Aushadhi"
-                  fill="#0D9488"
-                  radius={[6, 6, 0, 0]}
+                  fill="url(#genericBarGrad)"
+                  radius={[8, 8, 0, 0]}
                 />
               </BarChart>
             </ResponsiveContainer>
@@ -148,8 +191,8 @@ export function SavingsChart({
                     <td className="py-2.5 pr-3 text-slate-700">
                       <div>{item.generic_name}</div>
                       {item.source_citation && (
-                        <div className="text-[10px] text-slate-400">
-                          {item.source_citation}
+                        <div className="text-[10px] text-teal-700">
+                          Source: {item.source_citation}
                         </div>
                       )}
                     </td>

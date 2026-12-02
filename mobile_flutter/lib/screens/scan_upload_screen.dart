@@ -9,6 +9,7 @@ import 'package:unkooda_ai/models/unkooda_models.dart';
 import 'package:unkooda_ai/screens/clinical_widgets.dart';
 import 'package:unkooda_ai/services/api_service.dart';
 import 'package:unkooda_ai/services/vault_sync_service.dart';
+import 'package:unkooda_ai/theme/app_theme.dart';
 
 class ScanUploadScreen extends StatefulWidget {
   const ScanUploadScreen({super.key});
@@ -17,13 +18,31 @@ class ScanUploadScreen extends StatefulWidget {
   State<ScanUploadScreen> createState() => _ScanUploadScreenState();
 }
 
-class _ScanUploadScreenState extends State<ScanUploadScreen> {
+class _ScanUploadScreenState extends State<ScanUploadScreen>
+    with SingleTickerProviderStateMixin {
   final ImagePicker _picker = ImagePicker();
   DocumentSourceType _selectedDocType = DocumentSourceType.prescription;
   bool _isAnalyzing = false;
   String _agentStepStatus = 'Ready to scan Rx, receipt, or lab report';
   String? _statusNote;
   String? _errorNotice;
+
+  late final AnimationController _shimmerController;
+
+  @override
+  void initState() {
+    super.initState();
+    _shimmerController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1200),
+    );
+  }
+
+  @override
+  void dispose() {
+    _shimmerController.dispose();
+    super.dispose();
+  }
 
   Future<void> _pickAndAnalyze(ImageSource source) async {
     final vault = context.read<VaultSyncService>();
@@ -37,8 +56,14 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
       if (file == null) return;
       final bytes = await file.readAsBytes();
       await _runUpload(bytes, file.name, api, vault);
-    } catch (_) {
-      await _runOfflineDemoScan();
+    } catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _agentStepStatus = 'Capture or Upload Failed';
+        _errorNotice = vault.preferredLang == LanguageCode.ta
+            ? 'படம் எடுப்பதில் அல்லது பதிவேற்றுவதில் பிழை: $err'
+            : 'Failed to pick or upload file: $err';
+      });
     }
   }
 
@@ -54,11 +79,7 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
       _agentStepStatus = 'Running 3 Parallel ADK Agents...';
       _statusNote = null;
     });
-
-    if (vault.demoMode) {
-      await _runOfflineDemoScan();
-      return;
-    }
+    _shimmerController.repeat();
 
     try {
       final result = await api.uploadAndAnalyze(
@@ -67,13 +88,15 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
         docType: _selectedDocType,
         vaultId: vault.vaultId,
         lang: vault.preferredLang,
-        demoMode: vault.demoMode,
+        demoMode: false,
       );
       await vault.saveAuditResult(result);
       if (!mounted) return;
       setState(() {
         _agentStepStatus = 'All 3 ADK Agents Verified & Synced to Vault';
-        _statusNote = 'Synced live with Family Caregiver Portal.';
+        _statusNote = result.durationMs > 0
+            ? 'Completed concurrently in ${result.durationMs} ms via ${api.baseUrl}.'
+            : 'Synced live via ${api.baseUrl}.';
       });
     } on FormatException catch (err) {
       if (!mounted) return;
@@ -84,58 +107,27 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
             : err.message;
       });
     } on TimeoutException {
-      final fallback = ApiService.buildOfflineSampleAudit(
-        vaultId: vault.vaultId,
-        lang: vault.preferredLang,
-        docType: _selectedDocType,
-      );
-      await vault.saveAuditResult(fallback);
       if (!mounted) return;
       setState(() {
-        _agentStepStatus = 'Request Timed Out — Loaded Safe Demo Fallback';
+        _agentStepStatus = 'Gemini Request Timed Out';
         _errorNotice = vault.preferredLang == LanguageCode.ta
-            ? 'சர்வர் பதில் நேரம் முடிந்தது; ஆஃப்லைன் மாதிரி முடிவு காட்டப்படுகிறது.'
-            : 'Backend timed out; loaded deterministic offline preview.';
+            ? 'சர்வர் பதில் நேரம் முடிந்தது. இணையம் அல்லது FastAPI சர்வரைச் சரிபார்க்கவும்.'
+            : 'Live Gemini analysis timed out while contacting ${api.baseUrl}.';
       });
-    } catch (_) {
-      final fallback = ApiService.buildOfflineSampleAudit(
-        vaultId: vault.vaultId,
-        lang: vault.preferredLang,
-        docType: _selectedDocType,
-      );
-      await vault.saveAuditResult(fallback);
+    } catch (err) {
       if (!mounted) return;
       setState(() {
-        _agentStepStatus = 'Offline Demo Audit Saved';
-        _statusNote =
-            'Backend unreachable; loaded deterministic offline verification.';
+        _agentStepStatus = 'Live Gemini Analysis Failed';
+        _errorNotice = vault.preferredLang == LanguageCode.ta
+            ? 'பகுப்பாய்வு தோல்வியடைந்தது: $err'
+            : 'Live analysis failed: $err';
       });
     } finally {
+      _shimmerController.stop();
       if (mounted) {
         setState(() => _isAnalyzing = false);
       }
     }
-  }
-
-  Future<void> _runOfflineDemoScan() async {
-    final vault = context.read<VaultSyncService>();
-    setState(() {
-      _isAnalyzing = true;
-      _agentStepStatus = 'Running Rx Auditor · Analytics · Vernacular...';
-    });
-    await Future<void>.delayed(const Duration(milliseconds: 350));
-    final demoResult = ApiService.buildOfflineSampleAudit(
-      vaultId: vault.vaultId,
-      lang: vault.preferredLang,
-      docType: _selectedDocType,
-    );
-    await vault.saveAuditResult(demoResult);
-    if (!mounted) return;
-    setState(() {
-      _isAnalyzing = false;
-      _agentStepStatus = '3-Agent Verification Complete';
-      _statusNote = 'Sample audit saved to local vault & synced.';
-    });
   }
 
   @override
@@ -144,6 +136,7 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
     final lang = vault.preferredLang;
     final isTamil = lang == LanguageCode.ta;
     final audit = vault.activeAudit;
+    final timings = audit?.agentTimings ?? const <String, int>{};
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(16),
@@ -157,9 +150,9 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
                 ? 'மருந்துச்சீட்டு / ரசீது / ரத்தப் பரிசோதனை பதிவேற்றம்'
                 : 'Scan Prescription, Bill or Lab Report',
             style: const TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.bold,
-              color: Color(0xFF0F172A),
+              fontSize: 19,
+              fontWeight: FontWeight.w800,
+              color: UnkoodaColors.deepSlate,
             ),
           ),
           const SizedBox(height: 10),
@@ -171,9 +164,23 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
             children: DocumentSourceType.values.map((docType) {
               final selected = docType == _selectedDocType;
               return ChoiceChip(
-                label: Text(docType.value.replaceAll('_', ' ')),
+                label: Text(
+                  docType.value.replaceAll('_', ' '),
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 12,
+                    color: selected
+                        ? UnkoodaColors.deepTeal
+                        : UnkoodaColors.slate700,
+                  ),
+                ),
                 selected: selected,
                 selectedColor: const Color(0xFFCCFBF1),
+                side: BorderSide(
+                  color: selected
+                      ? UnkoodaColors.medicalTeal
+                      : UnkoodaColors.slate200,
+                ),
                 onSelected: (_) => setState(() => _selectedDocType = docType),
               );
             }).toList(),
@@ -190,13 +197,6 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
                     onPressed: _isAnalyzing
                         ? null
                         : () => _pickAndAnalyze(ImageSource.camera),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF0F766E),
-                      foregroundColor: Colors.white,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                    ),
                     icon: const Icon(Icons.camera_alt),
                     label: Text(
                       isTamil ? 'படம் எடுக்க' : 'Camera',
@@ -216,13 +216,6 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
                     onPressed: _isAnalyzing
                         ? null
                         : () => _pickAndAnalyze(ImageSource.gallery),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: const Color(0xFF0F172A),
-                      side: const BorderSide(color: Color(0xFFCBD5E1)),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                    ),
                     icon: const Icon(Icons.photo_library_outlined),
                     label: Text(
                       isTamil ? 'கேலரி' : 'Gallery',
@@ -236,25 +229,10 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
               ),
             ],
           ),
-          const SizedBox(height: 8),
-          TextButton.icon(
-            onPressed: _isAnalyzing ? null : _runOfflineDemoScan,
-            icon: const Icon(Icons.play_circle_outline),
-            label: Text(
-              isTamil
-                  ? 'மாதிரி மருந்துச்சீட்டை உடனே சோதிக்க'
-                  : 'Run Instant Demo Prescription Scan',
-            ),
-          ),
+          const SizedBox(height: 12),
 
-          // 3-Agent Progress Card
+          // 3-Agent Telemetry Card
           Card(
-            elevation: 0,
-            color: Colors.white,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: const BorderSide(color: Color(0xFFE2E8F0)),
-            ),
             child: Padding(
               padding: const EdgeInsets.all(14),
               child: Column(
@@ -266,12 +244,19 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
                         const SizedBox(
                           width: 18,
                           height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2.2),
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.3,
+                            color: UnkoodaColors.medicalTeal,
+                          ),
                         )
                       else
-                        const Icon(
-                          Icons.verified,
-                          color: Color(0xFF059669),
+                        Icon(
+                          _errorNotice != null
+                              ? Icons.error_outline
+                              : Icons.verified,
+                          color: _errorNotice != null
+                              ? UnkoodaColors.coralAlert
+                              : UnkoodaColors.emeraldSuccess,
                           size: 20,
                         ),
                       const SizedBox(width: 8),
@@ -279,31 +264,41 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
                         child: Text(
                           _agentStepStatus,
                           style: const TextStyle(
-                            fontWeight: FontWeight.bold,
+                            fontWeight: FontWeight.w800,
                             fontSize: 14,
+                            color: UnkoodaColors.deepSlate,
                           ),
                         ),
                       ),
                     ],
                   ),
                   if (_errorNotice != null) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      _errorNotice!,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: Color(0xFFB91C1C),
+                    const SizedBox(height: 8),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: UnkoodaColors.coralSoft,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: UnkoodaColors.coralBorder),
+                      ),
+                      child: Text(
+                        _errorNotice!,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: UnkoodaColors.coralAlert,
+                        ),
                       ),
                     ),
                   ],
                   if (_statusNote != null) ...[
-                    const SizedBox(height: 4),
+                    const SizedBox(height: 6),
                     Text(
                       _statusNote!,
                       style: const TextStyle(
                         fontSize: 12,
-                        color: Color(0xFF475569),
+                        color: UnkoodaColors.slate500,
                       ),
                     ),
                   ],
@@ -315,14 +310,17 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
                       _AgentPill(
                         label: 'Rx Auditor',
                         active: _isAnalyzing,
+                        durationMs: timings['rx_auditor'],
                       ),
                       _AgentPill(
                         label: 'Jan Aushadhi + Lab',
                         active: _isAnalyzing,
+                        durationMs: timings['analytics_agent'],
                       ),
                       _AgentPill(
                         label: 'Tamil Schedule',
                         active: _isAnalyzing,
+                        durationMs: timings['vernacular_agent'],
                       ),
                     ],
                   ),
@@ -332,143 +330,374 @@ class _ScanUploadScreenState extends State<ScanUploadScreen> {
           ),
           const SizedBox(height: 12),
 
-          // Jan Aushadhi Savings Highlight
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: const Color(0xFFECFDF5),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: const Color(0xFFA7F3D0)),
-            ),
-            child: Row(
-              children: [
-                const Icon(
-                  Icons.savings_outlined,
-                  color: Color(0xFF047857),
-                  size: 32,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        isTamil
-                            ? 'Jan Aushadhi மாதாந்திர சேமிப்பு'
-                            : 'Jan Aushadhi Monthly Savings',
-                        style: const TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: Color(0xFF065F46),
-                        ),
-                      ),
-                      Text(
-                        '₹${audit.totalMonthlySavingsInr.toStringAsFixed(0)} / month',
-                        style: const TextStyle(
-                          fontSize: 22,
-                          fontWeight: FontWeight.w900,
-                          color: Color(0xFF064E3B),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-
-          // Safety & Food-Drug Alerts
-          Text(
-            isTamil
-                ? 'உணவு & மருந்து பாதுகாப்பு எச்சரிக்கைகள் (${audit.alerts.length})'
-                : 'Safety & Food-Drug Alerts (${audit.alerts.length})',
-            style: const TextStyle(
-              fontSize: 15,
-              fontWeight: FontWeight.bold,
-              color: Color(0xFF0F172A),
-            ),
-          ),
-          const SizedBox(height: 8),
-          ...audit.alerts.map(
-            (alert) => Container(
-              margin: const EdgeInsets.only(bottom: 10),
-              padding: const EdgeInsets.all(14),
+          if (_isAnalyzing)
+            _ShimmerAuditSkeleton(controller: _shimmerController)
+          else if (audit == null)
+            Container(
+              padding: const EdgeInsets.all(20),
               decoration: BoxDecoration(
-                color: alert.severity == AlertSeverity.high
-                    ? const Color(0xFFFEF2F2)
-                    : const Color(0xFFFFFBEB),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: alert.severity == AlertSeverity.high
-                      ? const Color(0xFFFCA5A5)
-                      : const Color(0xFFFCD34D),
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: UnkoodaColors.slate200),
+              ),
+              child: Text(
+                isTamil
+                    ? 'இன்னும் நேரடி மருந்துச்சீட்டு ஸ்கேன் எதுவும் இல்லை. மேலே கேமரா அல்லது கேலரி மூலம் பதிவேற்றவும்.'
+                    : 'No live prescription or lab scan in this vault yet. Capture or upload an image above to analyze via Gemini ADK.',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 13,
+                  color: UnkoodaColors.slate500,
                 ),
               ),
+            )
+          else ...[
+            // Interactive Jan Aushadhi Monthly + Yearly Savings Card
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  colors: [Color(0xFFECFDF5), Color(0xFFF0FDFA)],
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                ),
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: const Color(0xFFA7F3D0)),
+              ),
               child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Row(
                     children: [
-                      Icon(
-                        Icons.warning_amber_rounded,
-                        size: 20,
-                        color: alert.severity == AlertSeverity.high
-                            ? const Color(0xFFDC2626)
-                            : const Color(0xFFD97706),
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: const Color(0xFFA7F3D0)),
+                        ),
+                        child: const Icon(
+                          Icons.savings_outlined,
+                          color: UnkoodaColors.emeraldSuccess,
+                          size: 28,
+                        ),
                       ),
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 12),
                       Expanded(
-                        child: Text(
-                          alert.title,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 14,
-                            color: Color(0xFF0F172A),
-                          ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              isTamil
+                                  ? 'Jan Aushadhi மாதாந்திர சேமிப்பு'
+                                  : 'Jan Aushadhi Monthly Savings',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: Color(0xFF065F46),
+                              ),
+                            ),
+                            Text(
+                              '₹${audit.totalMonthlySavingsInr.toStringAsFixed(0)} / month',
+                              style: const TextStyle(
+                                fontSize: 22,
+                                fontWeight: FontWeight.w900,
+                                color: Color(0xFF064E3B),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: UnkoodaColors.mintBorder),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            const Text(
+                              'YEARLY',
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w800,
+                                color: UnkoodaColors.deepTeal,
+                              ),
+                            ),
+                            Text(
+                              '₹${(audit.totalMonthlySavingsInr * 12).toStringAsFixed(0)}',
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w900,
+                                color: UnkoodaColors.deepSlate,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 6),
-                  Text(
-                    isTamil ? alert.explanationTa : alert.explanationEn,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      height: 1.4,
-                      color: Color(0xFF1E293B),
+                  if (audit.genericSavings.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    ExpansionTile(
+                      tilePadding: EdgeInsets.zero,
+                      childrenPadding: const EdgeInsets.only(top: 6),
+                      title: Text(
+                        isTamil
+                            ? '${audit.genericSavings.length} மருந்து விலை ஒப்பீடு காண்க'
+                            : 'Compare ${audit.genericSavings.length} Branded vs. Jan Aushadhi Items',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: UnkoodaColors.deepTeal,
+                        ),
+                      ),
+                      children: audit.genericSavings.map((item) {
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 6),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: UnkoodaColors.slate200),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      item.brandName,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w800,
+                                        fontSize: 13,
+                                        color: UnkoodaColors.deepSlate,
+                                      ),
+                                    ),
+                                    Text(
+                                      item.genericName,
+                                      style: const TextStyle(
+                                        fontSize: 11.5,
+                                        color: UnkoodaColors.slate500,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: [
+                                  Text(
+                                    '₹${item.brandedMonthlyInr.toStringAsFixed(0)} → ₹${item.janAushadhiMonthlyInr.toStringAsFixed(0)}',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: UnkoodaColors.deepTeal,
+                                    ),
+                                  ),
+                                  Text(
+                                    'Save ${item.savingsPercent.toStringAsFixed(0)}%',
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w800,
+                                      color: UnkoodaColors.emeraldSuccess,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        );
+                      }).toList(),
                     ),
-                  ),
+                  ],
                 ],
               ),
             ),
-          ),
+            const SizedBox(height: 14),
+
+            // Safety & Food-Drug Alerts with Visual Severity Badges
+            Text(
+              isTamil
+                  ? 'உணவு & மருந்து பாதுகாப்பு எச்சரிக்கைகள் (${audit.alerts.length})'
+                  : 'Safety & Food-Drug Alerts (${audit.alerts.length})',
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w800,
+                color: UnkoodaColors.deepSlate,
+              ),
+            ),
+            const SizedBox(height: 8),
+            ...audit.alerts.map((alert) {
+              final isHigh = alert.severity == AlertSeverity.high;
+              final isMod = alert.severity == AlertSeverity.moderate;
+              final badgeColor = isHigh
+                  ? UnkoodaColors.coralAlert
+                  : isMod
+                      ? UnkoodaColors.amberWarning
+                      : UnkoodaColors.medicalTeal;
+              final badgeLabel = isHigh
+                  ? 'HIGH RISK'
+                  : isMod
+                      ? 'TIMING / DIET'
+                      : 'INFO';
+
+              return Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: isHigh
+                      ? UnkoodaColors.coralSoft
+                      : isMod
+                          ? UnkoodaColors.amberSoft
+                          : UnkoodaColors.softMint,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: isHigh
+                        ? UnkoodaColors.coralBorder
+                        : isMod
+                            ? const Color(0xFFFCD34D)
+                            : UnkoodaColors.mintBorder,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.warning_amber_rounded,
+                          size: 20,
+                          color: badgeColor,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            alert.title,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 13.5,
+                              color: UnkoodaColors.deepSlate,
+                            ),
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: badgeColor,
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Text(
+                            badgeLabel,
+                            style: const TextStyle(
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w900,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      isTamil ? alert.explanationTa : alert.explanationEn,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        height: 1.4,
+                        color: UnkoodaColors.slate700,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }),
+          ],
         ],
       ),
     );
   }
 }
 
-class _AgentPill extends StatelessWidget {
-  const _AgentPill({required this.label, required this.active});
+class _ShimmerAuditSkeleton extends StatelessWidget {
+  const _ShimmerAuditSkeleton({required this.controller});
 
-  final String label;
-  final bool active;
+  final AnimationController controller;
 
   @override
   Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (context, _) {
+        final stop = controller.value;
+        final gradient = LinearGradient(
+          colors: const [
+            Color(0xFFE2E8F0),
+            Color(0xFFF8FAFC),
+            Color(0xFFE2E8F0),
+          ],
+          stops: [
+            (stop - 0.3).clamp(0.0, 1.0),
+            stop.clamp(0.0, 1.0),
+            (stop + 0.3).clamp(0.0, 1.0),
+          ],
+        );
+        return Column(
+          children: List.generate(3, (idx) {
+            return Container(
+              height: idx == 0 ? 84 : 68,
+              margin: const EdgeInsets.only(bottom: 10),
+              decoration: BoxDecoration(
+                gradient: gradient,
+                borderRadius: BorderRadius.circular(16),
+              ),
+            );
+          }),
+        );
+      },
+    );
+  }
+}
+
+class _AgentPill extends StatelessWidget {
+  const _AgentPill({
+    required this.label,
+    required this.active,
+    this.durationMs,
+  });
+
+  final String label;
+  final bool active;
+  final int? durationMs;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = durationMs != null && durationMs! > 0
+        ? '$label · ${durationMs}ms'
+        : label;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
         color: active ? const Color(0xFFCCFBF1) : const Color(0xFFF1F5F9),
         borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: active ? UnkoodaColors.mintBorder : UnkoodaColors.slate200,
+        ),
       ),
       child: Text(
-        label,
+        text,
         style: TextStyle(
-          fontSize: 12,
-          fontWeight: FontWeight.w600,
-          color: active ? const Color(0xFF0F766E) : const Color(0xFF334155),
+          fontSize: 11.5,
+          fontWeight: FontWeight.w700,
+          color: active ? UnkoodaColors.deepTeal : UnkoodaColors.slate700,
         ),
       ),
     );

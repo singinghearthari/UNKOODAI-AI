@@ -9,9 +9,16 @@ import React, {
   useState,
 } from "react";
 
-import { fetchVaultPrescriptions } from "@/lib/api";
+import {
+  BilingualApiError,
+  checkBackendHealth,
+  fetchVaultState,
+  upsertEmergencyProfile,
+  type BackendHealthResponse,
+} from "@/lib/api";
 import {
   getDefaultVaultId,
+  isDemoModeEnabled,
   isFirebaseConfigured,
   saveAuditToVault,
   saveLocalEmergencyProfile,
@@ -20,12 +27,8 @@ import {
   subscribeToVaultPrescriptions,
   type CaregiverUser,
 } from "@/lib/firebase";
-import {
-  DEFAULT_DEMO_EMERGENCY_PROFILE,
-  DEMO_LAB_RESULT,
-  DEMO_RX_RESULT,
-} from "@/lib/samples";
 import type {
+  BiomarkerPoint,
   EmergencyProfile,
   LanguageCode,
   PrescriptionAuditResult,
@@ -41,31 +44,59 @@ interface VaultContextValue {
   toggleDemoMode: () => void;
   user: CaregiverUser | null;
   firebaseReady: boolean;
+  backendStorageMode: string;
+  backendOnline: boolean;
+  backendHealth: BackendHealthResponse | null;
+  vaultSyncError: { en: string; ta: string } | null;
+  vaultLoading: boolean;
+  refreshVault: () => Promise<void>;
   audits: PrescriptionAuditResult[];
-  activeAudit: PrescriptionAuditResult;
+  biomarkers: BiomarkerPoint[];
+  activeAudit: PrescriptionAuditResult | null;
   setActiveAudit: (audit: PrescriptionAuditResult) => void;
   recordAuditResult: (audit: PrescriptionAuditResult) => Promise<void>;
-  emergencyProfile: EmergencyProfile;
+  emergencyProfile: EmergencyProfile | null;
   updateEmergencyProfile: (profile: EmergencyProfile) => void;
 }
 
 const VaultContext = createContext<VaultContextValue | null>(null);
 
+function mergeAuditsById(
+  primary: PrescriptionAuditResult[],
+  secondary: PrescriptionAuditResult[]
+): PrescriptionAuditResult[] {
+  const mergedMap = new Map<string, PrescriptionAuditResult>();
+  for (const item of [...primary, ...secondary]) {
+    if (!mergedMap.has(item.audit_id)) {
+      mergedMap.set(item.audit_id, item);
+    }
+  }
+  return Array.from(mergedMap.values())
+    .sort((a, b) => b.created_at.localeCompare(a.created_at))
+    .slice(0, 25);
+}
+
 export function VaultProvider({ children }: { children: React.ReactNode }) {
   const [vaultId, setVaultId] = useState<string>(() => getDefaultVaultId());
   const [preferredLang, setPreferredLang] = useState<LanguageCode>("ta");
-  // Keep Live Gemini API mode as the explicit default
-  const [demoMode, setDemoMode] = useState<boolean>(false);
+  const [demoMode, setDemoMode] = useState<boolean>(() => isDemoModeEnabled());
   const [user, setUser] = useState<CaregiverUser | null>(null);
-  const [audits, setAudits] = useState<PrescriptionAuditResult[]>([
-    DEMO_RX_RESULT,
-    DEMO_LAB_RESULT,
-  ]);
+  const [audits, setAudits] = useState<PrescriptionAuditResult[]>([]);
+  const [biomarkers, setBiomarkers] = useState<BiomarkerPoint[]>([]);
   const [selectedAudit, setSelectedAudit] =
     useState<PrescriptionAuditResult | null>(null);
-  const [emergencyProfile, setEmergencyProfile] = useState<EmergencyProfile>(
-    DEFAULT_DEMO_EMERGENCY_PROFILE
-  );
+  const [emergencyProfile, setEmergencyProfile] =
+    useState<EmergencyProfile | null>(null);
+  const [backendStorageMode, setBackendStorageMode] = useState<string>("checking");
+  const [backendOnline, setBackendOnline] = useState<boolean>(false);
+  const [backendHealth, setBackendHealth] =
+    useState<BackendHealthResponse | null>(null);
+  const [vaultSyncError, setVaultSyncError] = useState<{
+    en: string;
+    ta: string;
+  } | null>(null);
+  const [loadedVaultKey, setLoadedVaultKey] = useState<string>("");
+  const vaultLoading = loadedVaultKey !== vaultId;
 
   useEffect(() => {
     const unsubAuth = subscribeCaregiverAuth((nextUser) => {
@@ -75,81 +106,124 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const unsubRx = subscribeToVaultPrescriptions(vaultId, (nextAudits) => {
-      if (nextAudits.length > 0) {
-        setAudits(nextAudits);
+    const unsubRx = subscribeToVaultPrescriptions(
+      vaultId,
+      (nextAudits) => {
+        if (nextAudits.length > 0) {
+          setAudits((prev) => mergeAuditsById(nextAudits, prev));
+        }
+      },
+      (err) => {
+        setVaultSyncError({
+          en: `Firestore listener error: ${err.message}`,
+          ta: `Firestore இணைப்பு பிழை: ${err.message}`,
+        });
       }
-    });
-    const unsubProf = subscribeToEmergencyProfile(vaultId, (nextProfile) => {
-      setEmergencyProfile(nextProfile);
-    });
+    );
+    const unsubProf = subscribeToEmergencyProfile(
+      vaultId,
+      (nextProfile) => {
+        if (nextProfile) {
+          setEmergencyProfile(nextProfile);
+        }
+      },
+      (err) => {
+        setVaultSyncError({
+          en: `Firestore profile listener error: ${err.message}`,
+          ta: `Firestore சுயவிவர பிழை: ${err.message}`,
+        });
+      }
+    );
     return () => {
       unsubRx();
       unsubProf();
     };
+  }, [vaultId, user?.uid]);
+
+  const refreshVault = useCallback(async () => {
+    try {
+      const [snapshot, health] = await Promise.all([
+        fetchVaultState(vaultId),
+        checkBackendHealth().catch(() => null),
+      ]);
+      setBackendOnline(true);
+      if (health) setBackendHealth(health);
+      setBackendStorageMode(snapshot.storage_mode);
+      setAudits(snapshot.prescriptions);
+      setBiomarkers(snapshot.biomarkers ?? []);
+      setEmergencyProfile(snapshot.profile ?? null);
+      setVaultSyncError(null);
+    } catch (err) {
+      setBackendOnline(false);
+      if (err instanceof BilingualApiError) {
+        setVaultSyncError({ en: err.message, ta: err.messageTa });
+      } else {
+        setVaultSyncError({
+          en:
+            err instanceof Error
+              ? err.message
+              : "Failed to sync family vault from backend.",
+          ta: "குடும்ப பெட்டக தரவை சர்வரில் இருந்து பெற முடியவில்லை.",
+        });
+      }
+    } finally {
+      setLoadedVaultKey(vaultId);
+    }
   }, [vaultId]);
 
-  // Real-time mobile-to-web backend sync when Firebase web keys are absent
   useEffect(() => {
-    if (demoMode || isFirebaseConfigured()) return;
-
-    let cancelled = false;
-    const syncFromBackend = async () => {
-      try {
-        const remoteAudits = await fetchVaultPrescriptions(vaultId);
-        if (cancelled || remoteAudits.length === 0) return;
-        setAudits((prev) => {
-          const mergedMap = new Map<string, PrescriptionAuditResult>();
-          for (const item of [...remoteAudits, ...prev]) {
-            if (!mergedMap.has(item.audit_id)) {
-              mergedMap.set(item.audit_id, item);
-            }
-          }
-          return Array.from(mergedMap.values())
-            .sort((a, b) => b.created_at.localeCompare(a.created_at))
-            .slice(0, 25);
-        });
-      } catch {
-        // Backend offline; keep local demo state silently
-      }
-    };
-
-    void syncFromBackend();
+    const initialTimer = setTimeout(() => {
+      void refreshVault();
+    }, 0);
     const timer = setInterval(() => {
-      void syncFromBackend();
+      void refreshVault();
     }, 3500);
 
     return () => {
-      cancelled = true;
+      clearTimeout(initialTimer);
       clearInterval(timer);
     };
-  }, [vaultId, demoMode]);
+  }, [refreshVault]);
 
   const activeAudit = useMemo(() => {
     if (selectedAudit && selectedAudit.vault_id === vaultId) {
       return selectedAudit;
     }
-    return audits[0] ?? DEMO_RX_RESULT;
+    return audits[0] ?? null;
   }, [audits, selectedAudit, vaultId]);
 
   const recordAuditResult = useCallback(
     async (audit: PrescriptionAuditResult) => {
       setSelectedAudit(audit);
-      setAudits((prev) => [
-        audit,
-        ...prev.filter((item) => item.audit_id !== audit.audit_id),
-      ]);
+      setAudits((prev) => mergeAuditsById([audit], prev));
+      if (audit.biomarkers.length > 0) {
+        setBiomarkers((prev) => [...prev, ...audit.biomarkers]);
+      }
       await saveAuditToVault(audit);
+      await refreshVault();
     },
-    []
+    [refreshVault]
   );
 
   const updateEmergencyProfile = useCallback((profile: EmergencyProfile) => {
     setEmergencyProfile(profile);
     saveLocalEmergencyProfile(profile);
+    void upsertEmergencyProfile(profile).catch((err) => {
+      setVaultSyncError({
+        en:
+          err instanceof Error
+            ? err.message
+            : "Failed to persist emergency profile to backend.",
+        ta: "அவசர மருத்துவ சுயவிவரத்தை சர்வரில் சேமிக்க முடியவில்லை.",
+      });
+    });
   }, []);
 
   const toggleDemoMode = useCallback(() => {
+    if (!isDemoModeEnabled()) {
+      setDemoMode(false);
+      return;
+    }
     setDemoMode((prev) => !prev);
   }, []);
 
@@ -164,7 +238,14 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       toggleDemoMode,
       user,
       firebaseReady: isFirebaseConfigured(),
+      backendStorageMode,
+      backendOnline,
+      backendHealth,
+      vaultSyncError,
+      vaultLoading,
+      refreshVault,
       audits,
+      biomarkers,
       activeAudit,
       setActiveAudit: setSelectedAudit,
       recordAuditResult,
@@ -177,7 +258,14 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       demoMode,
       toggleDemoMode,
       user,
+      backendStorageMode,
+      backendOnline,
+      backendHealth,
+      vaultSyncError,
+      vaultLoading,
+      refreshVault,
       audits,
+      biomarkers,
       activeAudit,
       recordAuditResult,
       emergencyProfile,

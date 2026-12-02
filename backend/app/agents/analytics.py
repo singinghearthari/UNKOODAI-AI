@@ -353,6 +353,9 @@ def parse_analytics_output(
     medicines: list[MedicineItem] | None = None,
     historical_biomarkers: list[BiomarkerPoint] | None = None,
     extracted_biomarkers: list[BiomarkerPoint] | None = None,
+    *,
+    allow_fallback: bool = False,
+    strict: bool = False,
 ) -> AnalyticsOutput:
     """Parse raw ADK analytics output and compute deterministic savings & trends."""
     parsed_dict: dict[str, Any] = {}
@@ -362,9 +365,13 @@ def parse_analytics_output(
         parsed_dict = dict(raw)
     elif isinstance(raw, str) and raw.strip():
         parsed_dict = _extract_json_dict(raw)
+        if strict and not parsed_dict:
+            raise ValueError("analytics_agent returned unparseable non-JSON output.")
+    elif strict:
+        raise ValueError("analytics_agent produced no structured output.")
 
     raw_savings = parsed_dict.get("generic_savings") or []
-    if not raw_savings and medicines:
+    if not raw_savings and medicines and allow_fallback:
         generic_savings = fallback_generic_comparisons(medicines)
         total_savings = round(sum(item.monthly_savings_inr for item in generic_savings), 2)
     else:

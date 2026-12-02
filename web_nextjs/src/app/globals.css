@@ -3,6 +3,9 @@
 :root {
   --bg-canvas: #f8fafc;
   --ink-primary: #0f172a;
+  --brand-teal: #0d9488;
+  --brand-mint: #f0fdfa;
+  --alert-coral: #e11d48;
 }
 
 body {
@@ -19,6 +22,23 @@ body {
     Roboto,
     sans-serif;
   -webkit-font-smoothing: antialiased;
+}
+
+@keyframes waveformPulse {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+    opacity: 0.6;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.waveform-bar {
+  animation: waveformPulse 0.9s ease-in-out infinite;
+  transform-origin: center;
 }
 
 @media print {

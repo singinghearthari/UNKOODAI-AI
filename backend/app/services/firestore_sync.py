@@ -1,10 +1,12 @@
-"""Cloud Firestore persistence service with in-memory local fallback."""
+"""Cloud Firestore persistence service with persistent local JSON store fallback."""
 
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from threading import RLock
 from typing import Any
 
@@ -41,7 +43,7 @@ class FirestoreSyncService:
 
     Automatically uses Cloud Firestore via `firebase-admin` when valid
     service-account credentials exist at `FIREBASE_SERVICE_ACCOUNT_PATH`,
-    and cleanly falls back to an in-memory store for local development and tests.
+    and persists to a local JSON store (`backend/data/vaults.json`) otherwise.
     """
 
     def __init__(
@@ -53,8 +55,10 @@ class FirestoreSyncService:
         self._lock = RLock()
         self._db: Any | None = firestore_client
         self._is_mock_mode: bool = firestore_client is None
+        raw_store = (self._settings.local_vault_store_path or "").strip()
+        self._local_store_path: Path | None = Path(raw_store) if raw_store else None
 
-        # In-memory vault storage used when Firestore credentials are absent
+        # Local persistent vault storage used when Firestore credentials are absent
         self._vault_docs: dict[str, dict[str, Any]] = {}
         self._profiles: dict[str, EmergencyProfile] = {}
         self._emergency_cards: dict[str, EmergencyProfile] = {}
@@ -63,10 +67,12 @@ class FirestoreSyncService:
 
         if self._db is None:
             self._try_init_firestore()
+        if self._is_mock_mode:
+            self._load_local_store()
 
     @property
     def is_mock_mode(self) -> bool:
-        """Whether the service is running on the in-memory fallback store."""
+        """Whether the service is running on the local JSON fallback store."""
         return self._is_mock_mode
 
     def _try_init_firestore(self) -> None:
@@ -74,7 +80,8 @@ class FirestoreSyncService:
         if cred_path is None:
             logger.info(
                 "FIREBASE_SERVICE_ACCOUNT_PATH not configured or file missing; "
-                "using in-memory Firestore fallback."
+                "using persistent local vault store (%s).",
+                self._local_store_path or "memory-only",
             )
             self._is_mock_mode = True
             return
@@ -91,11 +98,108 @@ class FirestoreSyncService:
             logger.info("Connected to Cloud Firestore using %s", cred_path.name)
         except Exception as exc:  # pragma: no cover - defensive runtime fallback
             logger.warning(
-                "Failed to initialize Firebase Admin SDK (%s); falling back to memory store.",
+                "Failed to initialize Firebase Admin SDK (%s); falling back to local JSON store.",
                 exc,
             )
             self._db = None
             self._is_mock_mode = True
+
+    def _load_local_store(self) -> None:
+        if self._local_store_path is None or not self._local_store_path.is_file():
+            return
+        try:
+            raw_text = self._local_store_path.read_text(encoding="utf-8")
+            if not raw_text.strip():
+                return
+            payload = json.loads(raw_text)
+        except Exception as exc:
+            logger.warning("Failed to load local vault store %s (%s)", self._local_store_path, exc)
+            return
+
+        vaults = payload.get("vaults") if isinstance(payload, dict) else None
+        if not isinstance(vaults, dict):
+            return
+
+        with self._lock:
+            for vault_id, entry in vaults.items():
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("updated_at"):
+                    self._vault_docs[vault_id] = {"updated_at": str(entry["updated_at"])}
+
+                raw_profile = entry.get("profile")
+                if isinstance(raw_profile, dict):
+                    try:
+                        self._profiles[vault_id] = EmergencyProfile.model_validate(raw_profile)
+                    except Exception:
+                        pass
+
+                raw_card = entry.get("emergency_card")
+                if isinstance(raw_card, dict):
+                    try:
+                        self._emergency_cards[vault_id] = EmergencyProfile.model_validate(raw_card)
+                    except Exception:
+                        pass
+                elif vault_id in self._profiles:
+                    self._emergency_cards[vault_id] = self._profiles[vault_id]
+
+                raw_rx = entry.get("prescriptions")
+                if isinstance(raw_rx, dict):
+                    vault_rx: dict[str, PrescriptionAuditResult] = {}
+                    for audit_id, raw_audit in raw_rx.items():
+                        try:
+                            vault_rx[audit_id] = PrescriptionAuditResult.model_validate(raw_audit)
+                        except Exception:
+                            pass
+                    if vault_rx:
+                        self._prescriptions[vault_id] = vault_rx
+
+                raw_bio = entry.get("biomarkers")
+                if isinstance(raw_bio, list):
+                    pts: list[BiomarkerPoint] = []
+                    for raw_pt in raw_bio:
+                        try:
+                            pts.append(BiomarkerPoint.model_validate(raw_pt))
+                        except Exception:
+                            pass
+                    if pts:
+                        self._biomarkers[vault_id] = pts
+
+    def _persist_local_store(self) -> None:
+        if self._local_store_path is None:
+            return
+        all_vault_ids = (
+            set(self._vault_docs.keys())
+            | set(self._profiles.keys())
+            | set(self._emergency_cards.keys())
+            | set(self._prescriptions.keys())
+            | set(self._biomarkers.keys())
+        )
+        vaults_payload: dict[str, Any] = {}
+        for vault_id in sorted(all_vault_ids):
+            profile = self._profiles.get(vault_id)
+            card = self._emergency_cards.get(vault_id)
+            vaults_payload[vault_id] = {
+                "updated_at": self._vault_docs.get(vault_id, {}).get("updated_at") or _utc_now_iso(),
+                "profile": profile.model_dump(mode="json") if profile else None,
+                "emergency_card": card.model_dump(mode="json") if card else None,
+                "prescriptions": {
+                    aid: audit.model_dump(mode="json")
+                    for aid, audit in self._prescriptions.get(vault_id, {}).items()
+                },
+                "biomarkers": [
+                    pt.model_dump(mode="json")
+                    for pt in self._biomarkers.get(vault_id, [])
+                ],
+            }
+
+        self._local_store_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._local_store_path.with_suffix(f"{self._local_store_path.suffix}.tmp")
+        tmp_path.write_text(
+            json.dumps({"vaults": vaults_payload}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        tmp_path.replace(self._local_store_path)
 
     def seed_demo_vault(self, vault_id: str | None = None) -> EmergencyProfile:
         """Populate a deterministic demo family vault when running locally."""
@@ -156,6 +260,28 @@ class FirestoreSyncService:
             "recent_audits": recent_audits,
         }
 
+    def get_vault_state(self, vault_id: str, days: int = 180) -> dict[str, Any]:
+        """Return JSON-serializable persisted state for `GET /api/v1/vault/{vault_id}`."""
+        profile = self.get_emergency_profile_by_vault(vault_id)
+        recent_audits = self.get_recent_audits(vault_id, days=days)
+        biomarker_history = self.get_biomarker_history(vault_id, days=max(days, 365))
+        ctx = self.get_vault_context(vault_id)
+        updated_at = (
+            (profile.updated_at if profile else None)
+            or (recent_audits[0].created_at if recent_audits else None)
+            or self._vault_docs.get(vault_id, {}).get("updated_at")
+        )
+        return {
+            "vault_id": vault_id,
+            "storage_mode": "local_json" if self._is_mock_mode else "cloud_firestore",
+            "profile": profile.model_dump(mode="json") if profile else None,
+            "prescriptions": [audit.model_dump(mode="json") for audit in recent_audits],
+            "biomarkers": [pt.model_dump(mode="json") for pt in biomarker_history],
+            "active_medications": [med.model_dump(mode="json") for med in ctx["active_medications"]],
+            "active_medication_labels": ctx["active_medication_labels"],
+            "updated_at": updated_at,
+        }
+
     def save_audit_result(self, result: PrescriptionAuditResult) -> None:
         """Persist a validated PrescriptionAuditResult and extracted biomarkers."""
         now_iso = _utc_now_iso()
@@ -196,7 +322,15 @@ class FirestoreSyncService:
 
             if result.biomarkers:
                 bio_list = self._biomarkers.setdefault(result.vault_id, [])
-                bio_list.extend(result.biomarkers)
+                existing_keys = {
+                    (pt.test_name.lower().strip(), pt.date.strip(), pt.value)
+                    for pt in bio_list
+                }
+                for pt in result.biomarkers:
+                    key = (pt.test_name.lower().strip(), pt.date.strip(), pt.value)
+                    if key not in existing_keys:
+                        bio_list.append(pt)
+                        existing_keys.add(key)
 
             if result.vault_id in self._profiles:
                 profile = self._profiles[result.vault_id]
@@ -208,6 +342,8 @@ class FirestoreSyncService:
                 )
                 self._profiles[result.vault_id] = updated
                 self._emergency_cards[result.vault_id] = updated
+
+            self._persist_local_store()
 
     def get_recent_audits(
         self,
@@ -307,6 +443,7 @@ class FirestoreSyncService:
             )
             self._profiles[updated.vault_id] = updated
             self._emergency_cards[updated.vault_id] = updated
+            self._persist_local_store()
             return updated
 
     def get_emergency_profile_by_vault(self, vault_id: str) -> EmergencyProfile | None:

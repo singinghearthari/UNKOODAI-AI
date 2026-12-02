@@ -16,14 +16,7 @@ class VaultSyncService extends ChangeNotifier {
     bool enableFirebase = true,
   })  : _vaultId = initialVaultId,
         _preferredLang = initialLang,
-        _enableFirebase = enableFirebase,
-        _emergencyProfile = defaultEmergencyProfile(initialVaultId),
-        _audits = [
-          ApiService.buildOfflineSampleAudit(
-            vaultId: initialVaultId,
-            lang: initialLang,
-          ),
-        ];
+        _enableFirebase = enableFirebase;
 
   static const String _profileCacheKey = 'unkooda_emergency_profile_v1';
   static const String _auditsCacheKey = 'unkooda_audits_cache_v1';
@@ -34,9 +27,10 @@ class VaultSyncService extends ChangeNotifier {
   LanguageCode _preferredLang;
   bool _firebaseReady = false;
   bool _initialized = false;
-  bool _demoMode = false;
-  EmergencyProfile _emergencyProfile;
-  List<PrescriptionAuditResult> _audits;
+  bool _demoMode = const bool.fromEnvironment('DEMO_MODE', defaultValue: false);
+  String? _syncError;
+  EmergencyProfile? _emergencyProfile;
+  List<PrescriptionAuditResult> _audits = const [];
   Map<String, bool> _takenDoses = {};
 
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _rxSub;
@@ -47,9 +41,11 @@ class VaultSyncService extends ChangeNotifier {
   bool get firebaseReady => _firebaseReady;
   bool get initialized => _initialized;
   bool get demoMode => _demoMode;
-  EmergencyProfile get emergencyProfile => _emergencyProfile;
+  String? get syncError => _syncError;
+  EmergencyProfile? get emergencyProfile => _emergencyProfile;
   List<PrescriptionAuditResult> get audits => List.unmodifiable(_audits);
-  PrescriptionAuditResult get activeAudit => _audits.first;
+  PrescriptionAuditResult? get activeAudit =>
+      _audits.isEmpty ? null : _audits.first;
 
   List<MedicineItem> get activeMedicines {
     for (final audit in _audits) {
@@ -107,11 +103,26 @@ class VaultSyncService extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> syncFromBackend(ApiService api) async {
+    try {
+      final snapshot = await api.fetchVaultState(_vaultId);
+      _audits = snapshot.prescriptions;
+      _emergencyProfile = snapshot.profile;
+      _syncError = null;
+      await _persistToSharedPreferences();
+    } catch (err) {
+      _syncError = err.toString();
+    }
+    notifyListeners();
+  }
+
   Future<void> setVaultId(String nextVaultId) async {
     final trimmed = nextVaultId.trim();
     if (trimmed.isEmpty || trimmed == _vaultId) return;
     _vaultId = trimmed;
-    _emergencyProfile = defaultEmergencyProfile(_vaultId);
+    _emergencyProfile = null;
+    _audits = const [];
+    _syncError = null;
     if (_firebaseReady) {
       _attachFirestoreListeners(FirebaseFirestore.instance);
     }
@@ -167,27 +178,29 @@ class VaultSyncService extends ChangeNotifier {
       ..._audits.where((item) => item.auditId != result.auditId),
     ];
 
-    if (result.medicines.isNotEmpty) {
+    if (result.medicines.isNotEmpty && _emergencyProfile != null) {
+      final current = _emergencyProfile!;
       _emergencyProfile = EmergencyProfile(
-        vaultId: _emergencyProfile.vaultId,
-        patientName: _emergencyProfile.patientName,
-        age: _emergencyProfile.age,
-        bloodGroup: _emergencyProfile.bloodGroup,
-        chronicConditions: _emergencyProfile.chronicConditions,
-        severeAllergies: _emergencyProfile.severeAllergies,
+        vaultId: current.vaultId,
+        patientName: current.patientName,
+        age: current.age,
+        bloodGroup: current.bloodGroup,
+        chronicConditions: current.chronicConditions,
+        severeAllergies: current.severeAllergies,
         activeMedications: result.medicines
             .map(
               (m) =>
                   '${m.brandName} (${m.scheduleCode} ${m.mealInstruction.value})',
             )
             .toList(),
-        emergencyContactName: _emergencyProfile.emergencyContactName,
-        emergencyContactPhone: _emergencyProfile.emergencyContactPhone,
+        emergencyContactName: current.emergencyContactName,
+        emergencyContactPhone: current.emergencyContactPhone,
         preferredLanguage: _preferredLang,
-        publicToken: _emergencyProfile.publicToken,
+        publicToken: current.publicToken,
         updatedAt: DateTime.now().toUtc().toIso8601String(),
       );
     }
+    _syncError = null;
     notifyListeners();
 
     await _persistToSharedPreferences();
@@ -200,12 +213,23 @@ class VaultSyncService extends ChangeNotifier {
             .collection('prescriptions')
             .doc(result.auditId)
             .set(result.toJson());
-        await vaultRef
-            .collection('emergency_pass')
-            .doc('public_card')
-            .set(_emergencyProfile.toJson());
-      } catch (_) {}
+        if (_emergencyProfile != null) {
+          await vaultRef
+              .collection('emergency_pass')
+              .doc('public_card')
+              .set(_emergencyProfile!.toJson());
+        }
+      } catch (err) {
+        _syncError = err.toString();
+        notifyListeners();
+      }
     }
+  }
+
+  Future<void> saveEmergencyProfile(EmergencyProfile profile) async {
+    _emergencyProfile = profile;
+    notifyListeners();
+    await _persistToSharedPreferences();
   }
 
   String _doseKey(ScheduleSlot slot, MedicineItem med) {
@@ -226,11 +250,6 @@ class VaultSyncService extends ChangeNotifier {
       if (rawProfile != null && rawProfile.isNotEmpty) {
         _emergencyProfile = EmergencyProfile.fromJson(
           jsonDecode(rawProfile) as Map<String, dynamic>,
-        );
-      } else {
-        await prefs.setString(
-          _profileCacheKey,
-          jsonEncode(_emergencyProfile.toJson()),
         );
       }
 
@@ -261,10 +280,12 @@ class VaultSyncService extends ChangeNotifier {
   Future<void> _persistToSharedPreferences() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(
-        _profileCacheKey,
-        jsonEncode(_emergencyProfile.toJson()),
-      );
+      if (_emergencyProfile != null) {
+        await prefs.setString(
+          _profileCacheKey,
+          jsonEncode(_emergencyProfile!.toJson()),
+        );
+      }
       await prefs.setString(
         _auditsCacheKey,
         jsonEncode(_audits.take(15).map((a) => a.toJson()).toList()),

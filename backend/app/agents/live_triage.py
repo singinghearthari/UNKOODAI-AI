@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 from uuid import uuid4
@@ -108,12 +109,16 @@ class LiveTriageRelay:
         settings: Settings | None = None,
         sync_service: FirestoreSyncService,
         genai_client_factory: Callable[[str], Any] | None = None,
+        min_frame_interval_seconds: float = 0.5,
+        keepalive_interval_seconds: float = 20.0,
     ) -> None:
         self._settings = settings or get_settings()
         self._sync_service = sync_service
         self._genai_client_factory = genai_client_factory or (
             lambda api_key: genai.Client(api_key=api_key)
         )
+        self._min_frame_interval_seconds = min_frame_interval_seconds
+        self._keepalive_interval_seconds = keepalive_interval_seconds
 
     async def handle_websocket(
         self,
@@ -122,10 +127,56 @@ class LiveTriageRelay:
         vault_id: str = "demo-family-vault",
         language: LanguageCode = "ta",
     ) -> None:
-        """Accept a client WebSocket and bridge it to Gemini Live (or offline demo relay)."""
+        """Accept a client WebSocket immediately, emit handshake, and bridge to Gemini Live."""
         await websocket.accept()
+        self._settings.export_genai_env()
         vault_ctx = self._sync_service.get_vault_context(vault_id)
 
+        if not self._settings.has_google_api_key:
+            if self._settings.demo_mode:
+                await self._send_envelope(
+                    websocket,
+                    LiveTriageMessage(
+                        message_id=f"live-{uuid4().hex[:10]}",
+                        vault_id=vault_id,
+                        timestamp=_utc_now_iso(),
+                        direction="SERVER_TO_CLIENT",
+                        message_type="SESSION_STATUS",
+                        type="status",
+                        state="connected",
+                        language=language,
+                        text="Live triage connected in explicit demo mode (DEMO_MODE=true).",
+                        is_final=False,
+                        disclaimer=CLINICAL_SAFETY_DISCLAIMER,
+                    ),
+                )
+                await self._run_offline_ws_loop(websocket, vault_id=vault_id, language=language)
+                return
+
+            await self._send_envelope(
+                websocket,
+                LiveTriageMessage(
+                    message_id=f"err-{uuid4().hex[:10]}",
+                    vault_id=vault_id,
+                    timestamp=_utc_now_iso(),
+                    direction="SERVER_TO_CLIENT",
+                    message_type="ERROR",
+                    type="status",
+                    state="error",
+                    language=language,
+                    text=(
+                        "GOOGLE_API_KEY root .env கோப்பில் அமைக்கப்படவில்லை (DEMO_MODE=false)."
+                        if language == "ta"
+                        else "GOOGLE_API_KEY is not configured in root .env and DEMO_MODE is false."
+                    ),
+                    is_final=True,
+                    disclaimer=CLINICAL_SAFETY_DISCLAIMER,
+                ),
+            )
+            await websocket.close(code=1008)
+            return
+
+        # Emit immediate connection handshake before opening upstream Gemini Live session
         await self._send_envelope(
             websocket,
             LiveTriageMessage(
@@ -134,23 +185,23 @@ class LiveTriageRelay:
                 timestamp=_utc_now_iso(),
                 direction="SERVER_TO_CLIENT",
                 message_type="SESSION_STATUS",
+                type="status",
+                state="connected",
                 language=language,
-                text=(
-                    "Live triage connected."
-                    if self._settings.has_google_api_key
-                    else "Live triage connected in offline demo mode (set GOOGLE_API_KEY for live Gemini stream)."
-                ),
+                text="Live triage connected. Initializing Gemini Multimodal Live stream.",
                 is_final=False,
                 disclaimer=CLINICAL_SAFETY_DISCLAIMER,
             ),
         )
 
-        if not self._settings.has_google_api_key:
-            await self._run_offline_ws_loop(websocket, vault_id=vault_id, language=language)
-            return
-
         client = self._genai_client_factory(self._settings.google_api_key)
         config = build_live_connect_config(language, vault_ctx)
+        latest_frame_state: dict[str, Any] = {
+            "bytes": None,
+            "mime_type": "image/jpeg",
+            "last_forwarded_at": 0.0,
+            "client_disconnected": False,
+        }
 
         try:
             async with asyncio.timeout(self._settings.live_connect_timeout_seconds):
@@ -159,48 +210,35 @@ class LiveTriageRelay:
                     config=config,
                 )
                 live_session = await live_cm.__aenter__()
-        except TimeoutError:
-            await self._send_envelope(
+        except (TimeoutError, Exception) as exc:
+            logger.warning(
+                "Gemini Live upstream unavailable (%s); activating %s multimodal fallback.",
+                exc,
+                self._settings.gemini_fallback_text_model,
+            )
+            await self._send_status_event(
                 websocket,
-                LiveTriageMessage(
-                    message_id=f"err-{uuid4().hex[:10]}",
-                    vault_id=vault_id,
-                    timestamp=_utc_now_iso(),
-                    direction="SERVER_TO_CLIENT",
-                    message_type="ERROR",
-                    language=language,
-                    text=(
-                        "நேரடி Gemini இணைப்பு நேரம் முடிந்தது. மீண்டும் முயற்சிக்கவும்."
-                        if language == "ta"
-                        else "Gemini Live connection timed out. Please retry or inspect offline."
-                    ),
-                    is_final=True,
-                    disclaimer=CLINICAL_SAFETY_DISCLAIMER,
+                vault_id=vault_id,
+                language=language,
+                state="fallback_multimodal",
+                text=(
+                    f"நேரடி Live API கிடைக்கவில்லை; {self._settings.gemini_fallback_text_model} "
+                    "மல்டிமோடல் பயன்முறை இயக்கப்பட்டது."
+                    if language == "ta"
+                    else f"Gemini Live unavailable ({exc}); switched to fast {self._settings.gemini_fallback_text_model} multimodal fallback."
                 ),
             )
-            return
-        except Exception as exc:
-            logger.warning("Gemini Live connection failed (%s)", exc)
-            await self._send_envelope(
+            await self._run_multimodal_fallback_loop(
                 websocket,
-                LiveTriageMessage(
-                    message_id=f"err-{uuid4().hex[:10]}",
-                    vault_id=vault_id,
-                    timestamp=_utc_now_iso(),
-                    direction="SERVER_TO_CLIENT",
-                    message_type="ERROR",
-                    language=language,
-                    text=(
-                        f"நேரடி இணைப்பு துண்டிக்கப்பட்டது ({exc})."
-                        if language == "ta"
-                        else f"Live triage stream unavailable ({exc})."
-                    ),
-                    is_final=True,
-                    disclaimer=CLINICAL_SAFETY_DISCLAIMER,
-                ),
+                client=client,
+                vault_ctx=vault_ctx,
+                vault_id=vault_id,
+                language=language,
+                frame_state=latest_frame_state,
             )
             return
 
+        trigger_fallback = False
         try:
             client_task = asyncio.create_task(
                 self._forward_client_to_gemini(
@@ -208,6 +246,7 @@ class LiveTriageRelay:
                     live_session,
                     vault_id=vault_id,
                     default_lang=language,
+                    frame_state=latest_frame_state,
                 )
             )
             gemini_task = asyncio.create_task(
@@ -226,38 +265,90 @@ class LiveTriageRelay:
                 task.cancel()
             for task in done:
                 exc = task.exception()
-                if exc and not isinstance(exc, WebSocketDisconnect):
+                if isinstance(exc, WebSocketDisconnect):
+                    latest_frame_state["client_disconnected"] = True
                     raise exc
+                if exc is not None:
+                    raise exc
+            if not latest_frame_state["client_disconnected"] and gemini_task in done:
+                trigger_fallback = True
         except WebSocketDisconnect:
             logger.info("Live triage WebSocket disconnected for vault=%s", vault_id)
+            return
         except Exception as exc:
-            logger.warning("Gemini Live session error (%s)", exc)
-            try:
-                await self._send_envelope(
-                    websocket,
-                    LiveTriageMessage(
-                        message_id=f"err-{uuid4().hex[:10]}",
-                        vault_id=vault_id,
-                        timestamp=_utc_now_iso(),
-                        direction="SERVER_TO_CLIENT",
-                        message_type="ERROR",
-                        language=language,
-                        text=(
-                            f"நேரடி இணைப்பு தடைபட்டது: {exc}"
-                            if language == "ta"
-                            else f"Live triage stream interrupted: {exc}"
-                        ),
-                        is_final=True,
-                        disclaimer=CLINICAL_SAFETY_DISCLAIMER,
-                    ),
-                )
-            except Exception:
-                pass
+            logger.warning("Gemini Live session interrupted (%s)", exc)
+            if not latest_frame_state["client_disconnected"]:
+                trigger_fallback = True
         finally:
             try:
                 await live_cm.__aexit__(None, None, None)
             except Exception:
                 pass
+
+        if trigger_fallback and not latest_frame_state["client_disconnected"]:
+            await self._send_status_event(
+                websocket,
+                vault_id=vault_id,
+                language=language,
+                state="fallback_multimodal",
+                text=(
+                    f"Gemini Live இணைப்பு துண்டிக்கப்பட்டது; {self._settings.gemini_fallback_text_model} "
+                    "வழியாக தொடர்கிறது."
+                    if language == "ta"
+                    else f"Upstream Live stream closed; switched to {self._settings.gemini_fallback_text_model} multimodal fallback."
+                ),
+            )
+            await self._run_multimodal_fallback_loop(
+                websocket,
+                client=client,
+                vault_ctx=vault_ctx,
+                vault_id=vault_id,
+                language=language,
+                frame_state=latest_frame_state,
+            )
+
+    async def _send_status_event(
+        self,
+        websocket: WebSocket,
+        *,
+        vault_id: str,
+        language: LanguageCode,
+        state: str,
+        text: str,
+        msg_type_field: str = "status",
+    ) -> None:
+        await self._send_envelope(
+            websocket,
+            LiveTriageMessage(
+                message_id=f"stat-{uuid4().hex[:10]}",
+                vault_id=vault_id,
+                timestamp=_utc_now_iso(),
+                direction="SERVER_TO_CLIENT",
+                message_type="SESSION_STATUS",
+                type=msg_type_field,
+                state=state,
+                language=language,
+                text=text,
+                is_final=False,
+                disclaimer=CLINICAL_SAFETY_DISCLAIMER,
+            ),
+        )
+
+    @staticmethod
+    def _is_ping_payload(raw_text: str) -> bool:
+        stripped = raw_text.strip()
+        if stripped.lower() == "ping":
+            return True
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(payload, dict):
+            return False
+        return (
+            str(payload.get("type", "")).lower() == "ping"
+            or str(payload.get("message_type", "")).upper() == "PING"
+        )
 
     async def _forward_client_to_gemini(
         self,
@@ -266,10 +357,32 @@ class LiveTriageRelay:
         *,
         vault_id: str,
         default_lang: LanguageCode,
+        frame_state: dict[str, Any] | None = None,
     ) -> None:
+        state_ref = frame_state if frame_state is not None else {
+            "bytes": None,
+            "mime_type": "image/jpeg",
+            "last_forwarded_at": 0.0,
+            "client_disconnected": False,
+        }
         while True:
-            packet = await websocket.receive()
+            try:
+                packet = await asyncio.wait_for(
+                    websocket.receive(),
+                    timeout=self._keepalive_interval_seconds,
+                )
+            except TimeoutError:
+                await self._send_status_event(
+                    websocket,
+                    vault_id=vault_id,
+                    language=default_lang,
+                    state="connected",
+                    text="keepalive",
+                )
+                continue
+
             if packet.get("type") == "websocket.disconnect":
+                state_ref["client_disconnected"] = True
                 raise WebSocketDisconnect()
 
             if packet.get("bytes") is not None:
@@ -283,6 +396,17 @@ class LiveTriageRelay:
             if not raw_text:
                 continue
 
+            if self._is_ping_payload(raw_text):
+                await self._send_status_event(
+                    websocket,
+                    vault_id=vault_id,
+                    language=default_lang,
+                    state="connected",
+                    text="pong",
+                    msg_type_field="pong",
+                )
+                continue
+
             msg = self._parse_client_payload(
                 raw_text,
                 vault_id=vault_id,
@@ -290,10 +414,19 @@ class LiveTriageRelay:
             )
             if msg.message_type == "VIDEO_FRAME" and msg.image_base64:
                 img_bytes = base64.b64decode(msg.image_base64)
+                img_mime = msg.mime_type or "image/jpeg"
+                state_ref["bytes"] = img_bytes
+                state_ref["mime_type"] = img_mime
+
+                now_mono = time.monotonic()
+                if now_mono - float(state_ref["last_forwarded_at"]) < self._min_frame_interval_seconds:
+                    continue
+                state_ref["last_forwarded_at"] = now_mono
+
                 await live_session.send_realtime_input(
                     video=types.Blob(
                         data=img_bytes,
-                        mime_type=msg.mime_type or "image/jpeg",
+                        mime_type=img_mime,
                     )
                 )
             elif msg.message_type == "AUDIO_CHUNK" and msg.audio_base64:
@@ -312,6 +445,182 @@ class LiveTriageRelay:
                     ),
                     turn_complete=True,
                 )
+
+    async def evaluate_single_frame(
+        self,
+        *,
+        vault_id: str,
+        language: LanguageCode,
+        image_bytes: bytes | None = None,
+        mime_type: str = "image/jpeg",
+        text_query: str | None = None,
+        client: Any | None = None,
+    ) -> LiveTriageMessage:
+        """Run fast single-turn multimodal fallback (`gemini-2.5-flash`) for HTTP/WS fallback."""
+        self._settings.export_genai_env()
+        vault_ctx = self._sync_service.get_vault_context(vault_id)
+        if not self._settings.has_google_api_key and client is None:
+            raise ValueError(
+                "GOOGLE_API_KEY is not configured in root .env and DEMO_MODE is false."
+            )
+
+        genai_client = client or self._genai_client_factory(self._settings.google_api_key)
+        parts: list[Any] = []
+        if image_bytes:
+            parts.append(types.Part.from_bytes(data=image_bytes, mime_type=mime_type or "image/jpeg"))
+        prompt = (text_query or "").strip() or (
+            "Inspect this medicine strip, label, or prescription frame. "
+            "Report brand/generic name, EXP expiry date, Batch number if legible, "
+            "conflicts with vault medications/allergies, and brief meal/coffee timing guidance."
+        )
+        parts.append(types.Part.from_text(text=prompt))
+
+        response = await genai_client.aio.models.generate_content(
+            model=self._settings.gemini_fallback_text_model,
+            contents=types.Content(role="user", parts=parts),
+            config=types.GenerateContentConfig(
+                system_instruction=build_live_system_instruction(language, vault_ctx),
+                temperature=0.2,
+            ),
+        )
+        reply_text = (getattr(response, "text", None) or "").strip()
+        if not reply_text:
+            raise RuntimeError("Fallback multimodal model returned empty triage response.")
+
+        detected_med, expiry_date, batch_no, alerts = parse_live_metadata_from_text(reply_text)
+        msg_type = "SAFETY_ALERT" if alerts else "TRIAGE_RESPONSE"
+        return LiveTriageMessage(
+            message_id=f"fb-{uuid4().hex[:10]}",
+            vault_id=vault_id,
+            timestamp=_utc_now_iso(),
+            direction="SERVER_TO_CLIENT",
+            message_type=msg_type,
+            type="triage",
+            state="fallback_multimodal",
+            language=language,
+            text=reply_text,
+            detected_medicine=detected_med,
+            expiry_date=expiry_date,
+            batch_number=batch_no,
+            alerts=alerts,
+            is_final=True,
+            disclaimer=CLINICAL_SAFETY_DISCLAIMER,
+        )
+
+    async def _run_multimodal_fallback_loop(
+        self,
+        websocket: WebSocket,
+        *,
+        client: Any,
+        vault_ctx: dict[str, Any],  # noqa: ARG002
+        vault_id: str,
+        language: LanguageCode,
+        frame_state: dict[str, Any],
+    ) -> None:
+        last_analyzed_at = 0.0
+        try:
+            while True:
+                try:
+                    packet = await asyncio.wait_for(
+                        websocket.receive(),
+                        timeout=self._keepalive_interval_seconds,
+                    )
+                except TimeoutError:
+                    await self._send_status_event(
+                        websocket,
+                        vault_id=vault_id,
+                        language=language,
+                        state="fallback_multimodal",
+                        text="keepalive",
+                    )
+                    continue
+
+                if packet.get("type") == "websocket.disconnect":
+                    break
+
+                raw_text = packet.get("text")
+                if raw_text and self._is_ping_payload(raw_text):
+                    await self._send_status_event(
+                        websocket,
+                        vault_id=vault_id,
+                        language=language,
+                        state="fallback_multimodal",
+                        text="pong",
+                        msg_type_field="pong",
+                    )
+                    continue
+
+                if packet.get("bytes") is not None:
+                    continue
+
+                if not raw_text:
+                    continue
+
+                msg = self._parse_client_payload(
+                    raw_text,
+                    vault_id=vault_id,
+                    default_lang=language,
+                )
+                msg_lang = msg.language
+                if msg.message_type == "VIDEO_FRAME" and msg.image_base64:
+                    img_bytes = base64.b64decode(msg.image_base64)
+                    frame_state["bytes"] = img_bytes
+                    frame_state["mime_type"] = msg.mime_type or "image/jpeg"
+                    now_mono = time.monotonic()
+                    if now_mono - last_analyzed_at < max(1.0, self._min_frame_interval_seconds):
+                        continue
+                    last_analyzed_at = now_mono
+                    try:
+                        reply = await self.evaluate_single_frame(
+                            vault_id=vault_id,
+                            language=msg_lang,
+                            image_bytes=img_bytes,
+                            mime_type=frame_state["mime_type"],
+                            text_query=msg.text,
+                            client=client,
+                        )
+                    except Exception as exc:
+                        reply = LiveTriageMessage(
+                            message_id=f"err-{uuid4().hex[:10]}",
+                            vault_id=vault_id,
+                            timestamp=_utc_now_iso(),
+                            direction="SERVER_TO_CLIENT",
+                            message_type="ERROR",
+                            type="status",
+                            state="error",
+                            language=msg_lang,
+                            text=f"Multimodal fallback error: {exc}",
+                            is_final=True,
+                            disclaimer=CLINICAL_SAFETY_DISCLAIMER,
+                        )
+                    await self._send_envelope(websocket, reply)
+                elif msg.text:
+                    try:
+                        reply = await self.evaluate_single_frame(
+                            vault_id=vault_id,
+                            language=msg_lang,
+                            image_bytes=frame_state.get("bytes"),
+                            mime_type=str(frame_state.get("mime_type") or "image/jpeg"),
+                            text_query=msg.text,
+                            client=client,
+                        )
+                    except Exception as exc:
+                        reply = LiveTriageMessage(
+                            message_id=f"err-{uuid4().hex[:10]}",
+                            vault_id=vault_id,
+                            timestamp=_utc_now_iso(),
+                            direction="SERVER_TO_CLIENT",
+                            message_type="ERROR",
+                            type="status",
+                            state="error",
+                            language=msg_lang,
+                            text=f"Multimodal fallback query error: {exc}",
+                            is_final=True,
+                            disclaimer=CLINICAL_SAFETY_DISCLAIMER,
+                        )
+                    await self._send_envelope(websocket, reply)
+        except WebSocketDisconnect:
+            logger.info("Multimodal fallback WebSocket disconnected for vault=%s", vault_id)
 
     async def _forward_gemini_to_client(
         self,

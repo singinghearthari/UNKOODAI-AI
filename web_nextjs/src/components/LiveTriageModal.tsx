@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 
 import {
+  analyzeLiveFrameHttp,
   createLiveTriageSocket,
   type LiveTriageClientHandle,
 } from "@/lib/api";
@@ -35,11 +36,13 @@ export function LiveTriageModal({
   const socketRef = useRef<LiveTriageClientHandle | null>(null);
 
   const [connected, setConnected] = useState(false);
+  const [liveState, setLiveState] = useState<string>("connecting");
   const [wsError, setWsError] = useState("");
   const [reconnectTick, setReconnectTick] = useState(0);
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState("");
   const [queryText, setQueryText] = useState("");
+  const [httpBusy, setHttpBusy] = useState(false);
   const [messages, setMessages] = useState<LiveTriageMessage[]>([]);
 
   useEffect(() => {
@@ -49,8 +52,8 @@ export function LiveTriageModal({
       if (socketRef.current?.socket.readyState === WebSocket.CONNECTING) {
         setWsError(
           language === "ta"
-            ? "நேரடி இணைப்பு நேரம் முடிந்தது. சர்வரைச் சரிபார்த்து மீண்டும் முயற்சிக்கவும்."
-            : "WebSocket connection timed out. Ensure FastAPI backend is running."
+            ? "நேரடி இணைப்பு நேரம் முடிந்தது. HTTP fallback மூலம் தொடரலாம்."
+            : "WebSocket connection timed out; HTTP frame fallback remains active."
         );
         socketRef.current.close();
       }
@@ -63,21 +66,31 @@ export function LiveTriageModal({
         clearTimeout(connectTimer);
         setWsError("");
         setConnected(true);
+        setLiveState("connected");
       },
       onClose: () => {
         clearTimeout(connectTimer);
         setConnected(false);
+        setLiveState("reconnecting");
       },
       onError: () => {
         clearTimeout(connectTimer);
         setConnected(false);
+        setLiveState("reconnecting");
         setWsError(
           language === "ta"
             ? "நேரடி WebSocket இணைப்பு துண்டிக்கப்பட்டது."
-            : "Live triage WebSocket disconnected. Click Reconnect to try again."
+            : "Live triage WebSocket disconnected. HTTP fallback is ready or click Reconnect."
         );
       },
       onMessage: (msg) => {
+        if (msg.state) {
+          setLiveState(msg.state);
+        }
+        if (msg.message_type === "ERROR") {
+          setConnected(false);
+          setWsError(msg.text || "Gemini Live error.");
+        }
         setMessages((prev) => [msg, ...prev].slice(0, 20));
       },
     });
@@ -128,27 +141,68 @@ export function LiveTriageModal({
     setCameraActive(false);
   };
 
-  const captureAndSendFrame = () => {
-    if (!videoRef.current || !canvasRef.current || !socketRef.current) return;
+  const captureFrameBase64 = (): string => {
+    if (!videoRef.current || !canvasRef.current) return "";
     const video = videoRef.current;
     const canvas = canvasRef.current;
     canvas.width = video.videoWidth || 640;
     canvas.height = video.videoHeight || 480;
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    if (!ctx) return "";
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const dataUrl = canvas.toDataURL("image/jpeg", 0.78);
-    const base64 = dataUrl.split(",")[1] || "";
-    if (base64) {
+    return dataUrl.split(",")[1] || "";
+  };
+
+  const captureAndSendFrame = async () => {
+    const base64 = captureFrameBase64();
+    if (!base64) return;
+    if (connected && socketRef.current) {
       socketRef.current.sendVideoFrame(base64, "image/jpeg");
+      return;
+    }
+    setHttpBusy(true);
+    try {
+      const msg = await analyzeLiveFrameHttp({
+        vaultId,
+        lang: language,
+        imageBase64: base64,
+        mimeType: "image/jpeg",
+      });
+      setMessages((prev) => [msg, ...prev].slice(0, 20));
+    } catch (err) {
+      setWsError(err instanceof Error ? err.message : "HTTP triage failed.");
+    } finally {
+      setHttpBusy(false);
     }
   };
 
-  const handleSendQuery = (e: React.FormEvent) => {
+  const handleSendQuery = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!queryText.trim() || !socketRef.current) return;
-    socketRef.current.sendTextQuery(queryText.trim(), language);
+    const trimmed = queryText.trim();
+    if (!trimmed) return;
     setQueryText("");
+
+    if (connected && socketRef.current) {
+      socketRef.current.sendTextQuery(trimmed, language);
+      return;
+    }
+
+    setHttpBusy(true);
+    try {
+      const imageBase64 = cameraActive ? captureFrameBase64() : undefined;
+      const msg = await analyzeLiveFrameHttp({
+        vaultId,
+        lang: language,
+        imageBase64: imageBase64 || undefined,
+        text: trimmed,
+      });
+      setMessages((prev) => [msg, ...prev].slice(0, 20));
+    } catch (err) {
+      setWsError(err instanceof Error ? err.message : "HTTP triage query failed.");
+    } finally {
+      setHttpBusy(false);
+    }
   };
 
   const speakResponse = (text: string, lang: LanguageCode) => {
@@ -177,7 +231,11 @@ export function LiveTriageModal({
               </h2>
               <p className="text-xs text-slate-500">
                 WebSocket: /ws/v1/live-triage ·{" "}
-                {connected ? "Connected" : "Connecting / Standby"}
+                {connected
+                  ? liveState === "fallback_multimodal"
+                    ? "Gemini 2.5 Flash Fallback Active"
+                    : "Live AI Connected"
+                  : "Standby / HTTP Fallback Ready"}
               </p>
             </div>
           </div>
@@ -252,12 +310,12 @@ export function LiveTriageModal({
                 <>
                   <button
                     type="button"
-                    onClick={captureAndSendFrame}
-                    disabled={!connected}
+                    onClick={() => void captureAndSendFrame()}
+                    disabled={httpBusy}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
                   >
                     <Camera className="h-3.5 w-3.5" />
-                    Scan Frame Now
+                    {httpBusy ? "Inspecting..." : "Scan Frame Now"}
                   </button>
                   <button
                     type="button"
@@ -271,7 +329,7 @@ export function LiveTriageModal({
               )}
             </div>
 
-            <form onSubmit={handleSendQuery} className="flex gap-2">
+            <form onSubmit={(e) => void handleSendQuery(e)} className="flex gap-2">
               <input
                 type="text"
                 value={queryText}
@@ -285,11 +343,11 @@ export function LiveTriageModal({
               />
               <button
                 type="submit"
-                disabled={!connected}
+                disabled={httpBusy}
                 className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
               >
                 <Send className="h-3.5 w-3.5" />
-                Ask
+                {httpBusy ? "..." : "Ask"}
               </button>
             </form>
           </div>
@@ -305,7 +363,8 @@ export function LiveTriageModal({
                 <div
                   key={msg.message_id}
                   className={`rounded-lg border p-2.5 text-xs ${
-                    msg.message_type === "SAFETY_ALERT"
+                    msg.message_type === "SAFETY_ALERT" ||
+                    msg.message_type === "ERROR"
                       ? "border-rose-300 bg-rose-50 text-rose-950"
                       : "border-slate-200 bg-white text-slate-800"
                   }`}

@@ -15,16 +15,20 @@ import { ClinicalErrorBoundary } from "@/components/ClinicalErrorBoundary";
 import { EmergencyQrModal } from "@/components/EmergencyQrModal";
 import { UnkoodaLogo } from "@/components/UnkoodaLogo";
 import { useVault } from "@/components/VaultProvider";
-import { fetchDoctorBrief } from "@/lib/api";
+import { BilingualApiError, fetchDoctorBrief } from "@/lib/api";
 import { downloadIcsFile, generateMedicationIcs } from "@/lib/ics";
-import { buildFallbackDoctorBrief } from "@/lib/samples";
 import type { DoctorBrief } from "@/types/unkooda";
 
 export default function DoctorBriefPage() {
-  const { vaultId, preferredLang, audits, emergencyProfile } = useVault();
-  const [brief, setBrief] = useState<DoctorBrief>(() =>
-    buildFallbackDoctorBrief(vaultId, audits, emergencyProfile)
-  );
+  const { vaultId, preferredLang, emergencyProfile } = useVault();
+  const [brief, setBrief] = useState<DoctorBrief | null>(null);
+  const [errorBanner, setErrorBanner] = useState<{
+    en: string;
+    ta: string;
+  } | null>(null);
+  const requestKey = `${vaultId}:${preferredLang}`;
+  const [resolvedKey, setResolvedKey] = useState<string>("");
+  const loading = resolvedKey !== requestKey;
   const [copiedWhatsApp, setCopiedWhatsApp] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
 
@@ -36,32 +40,51 @@ export default function DoctorBriefPage() {
       preferredLang,
     })
       .then((remote) => {
-        if (active && remote.active_medications.length > 0) {
+        if (active) {
           setBrief(remote);
+          setErrorBanner(null);
+          setResolvedKey(requestKey);
         }
       })
-      .catch(() => {
-        if (active) {
-          setBrief(buildFallbackDoctorBrief(vaultId, audits, emergencyProfile));
+      .catch((err) => {
+        if (!active) return;
+        setBrief(null);
+        if (err instanceof BilingualApiError) {
+          setErrorBanner({ en: err.message, ta: err.messageTa });
+        } else {
+          const message =
+            err instanceof Error
+              ? err.message
+              : "Failed to load physician consultation brief from backend.";
+          setErrorBanner({
+            en: message,
+            ta: `மருத்துவ சுருக்கத்தை ஏற்ற முடியவில்லை: ${message}`,
+          });
         }
+        setResolvedKey(requestKey);
       });
     return () => {
       active = false;
     };
-  }, [vaultId, preferredLang, audits, emergencyProfile]);
+  }, [vaultId, preferredLang, requestKey]);
+
+  const patientDisplayName =
+    emergencyProfile?.patient_name || `Vault ${vaultId}`;
 
   const handleDownloadIcs = () => {
+    if (!brief) return;
     const ics =
       brief.ics_content ||
       generateMedicationIcs(
         brief.active_medications,
-        emergencyProfile.patient_name,
+        patientDisplayName,
         vaultId
       );
     downloadIcsFile(ics, `unkooda-${vaultId}-doctor-brief.ics`);
   };
 
-  const handleCopyWhatsAppDigest = async () => {
+  const buildWhatsAppDigest = () => {
+    if (!brief) return "";
     const medsText = brief.active_medications
       .map(
         (m) =>
@@ -71,17 +94,26 @@ export default function DoctorBriefPage() {
     const questionsText = brief.questions_ta
       .map((q, idx) => `${idx + 1}. ${q}`)
       .join("\n");
-    const digest =
-      `*UNKOODA AI — Family Caregiver Digest (${emergencyProfile.patient_name})*\n` +
-      `Allergies: ${emergencyProfile.severe_allergies.join(", ") || "None"}\n\n` +
+    return (
+      `*UNKOODA AI — Family Caregiver Digest (${patientDisplayName})*\n` +
+      `Allergies: ${emergencyProfile?.severe_allergies.join(", ") || "None"}\n\n` +
       `*Active Schedule:*\n${medsText}\n\n` +
       `*Doctor Visit Questions (தமிழ்):*\n${questionsText}\n\n` +
-      `_${brief.disclaimer}_`;
+      `_${brief.disclaimer}_`
+    );
+  };
 
+  const handleCopyWhatsAppDigest = async () => {
+    const digest = buildWhatsAppDigest();
+    if (!digest) return;
     await navigator.clipboard.writeText(digest);
     setCopiedWhatsApp(true);
     setTimeout(() => setCopiedWhatsApp(false), 2500);
   };
+
+  const whatsappShareHref = brief
+    ? `https://wa.me/?text=${encodeURIComponent(buildWhatsAppDigest())}`
+    : "#";
 
   return (
     <ClinicalErrorBoundary sectionName="Clinical Doctor Brief">
@@ -89,11 +121,11 @@ export default function DoctorBriefPage() {
         {/* Toolbar (hidden during print) */}
         <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
           <div>
-            <div className="flex items-center gap-2 text-xs font-semibold text-teal-800">
+            <div className="flex items-center gap-2 text-xs font-bold text-teal-800">
               <FileText className="h-4 w-4" />
-              1-Page Physician Consultation Summary
+              Hospital-Ready 1-Page Consultation Summary
             </div>
-            <h1 className="mt-1 text-2xl font-bold text-slate-900">
+            <h1 className="mt-1 text-2xl font-extrabold text-slate-900">
               Ask My Doctor — Clinical Brief &amp; Caregiver Export
             </h1>
           </div>
@@ -102,15 +134,16 @@ export default function DoctorBriefPage() {
             <button
               type="button"
               onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-800"
             >
               <Printer className="h-3.5 w-3.5" />
-              Print 1-Page Brief
+              Print / Export PDF
             </button>
             <button
               type="button"
               onClick={handleDownloadIcs}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800"
+              disabled={!brief}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-teal-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-teal-800 disabled:opacity-50"
             >
               <CalendarPlus className="h-3.5 w-3.5" />
               Download .ics Calendar
@@ -118,7 +151,8 @@ export default function DoctorBriefPage() {
             <button
               type="button"
               onClick={() => void handleCopyWhatsAppDigest()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100"
+              disabled={!brief}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
             >
               {copiedWhatsApp ? (
                 <Check className="h-3.5 w-3.5" />
@@ -127,10 +161,20 @@ export default function DoctorBriefPage() {
               )}
               {copiedWhatsApp ? "Copied for WhatsApp" : "Copy WhatsApp Digest"}
             </button>
+            {brief && (
+              <a
+                href={whatsappShareHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+              >
+                Share on WhatsApp
+              </a>
+            )}
             <button
               type="button"
               onClick={() => setQrOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-800 hover:bg-rose-100"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-800 hover:bg-rose-100"
             >
               <QrCode className="h-3.5 w-3.5" />
               Emergency QR Pass
@@ -138,7 +182,24 @@ export default function DoctorBriefPage() {
           </div>
         </div>
 
-        {/* Printable 1-page Clinical Brief Sheet */}
+        {errorBanner ? (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-300 bg-rose-50 p-5 text-xs text-rose-950"
+          >
+            <div className="font-bold">
+              {preferredLang === "ta" ? errorBanner.ta : errorBanner.en}
+            </div>
+            <div className="mt-1 text-[11px] text-rose-800">
+              {preferredLang === "ta" ? errorBanner.en : errorBanner.ta}
+            </div>
+          </div>
+        ) : loading || !brief ? (
+          <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-500 shadow-sm">
+            Loading 1-page physician brief from UNKOODA AI backend...
+          </div>
+        ) : (
+        /* Printable 1-page Clinical Brief Sheet */
         <article className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm print:border-0 print:p-0 print:shadow-none">
           <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-4">
             <div className="flex items-start gap-3">
@@ -148,7 +209,9 @@ export default function DoctorBriefPage() {
                   UNKOODA AI · Clinical Consultation Brief ({brief.period_days}-Day Lookback)
                 </div>
                 <h2 className="mt-1 text-xl font-bold text-slate-900">
-                  {emergencyProfile.patient_name} ({emergencyProfile.age}Y)
+                  {emergencyProfile
+                    ? `${emergencyProfile.patient_name} (${emergencyProfile.age}Y)`
+                    : `Family Vault: ${vaultId}`}
                 </h2>
                 <p className="mt-1 text-xs text-slate-600">
                   {brief.patient_summary}
@@ -158,11 +221,11 @@ export default function DoctorBriefPage() {
 
             <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs">
               <div className="font-bold text-rose-900">
-                Blood Group: {emergencyProfile.blood_group}
+                Blood Group: {emergencyProfile?.blood_group || "Not set"}
               </div>
               <div className="text-rose-800">
                 Allergies:{" "}
-                {emergencyProfile.severe_allergies.join(", ") || "None"}
+                {emergencyProfile?.severe_allergies.join(", ") || "None recorded"}
               </div>
             </div>
           </div>
@@ -278,6 +341,7 @@ export default function DoctorBriefPage() {
             <span>{brief.disclaimer}</span>
           </div>
         </article>
+        )}
       </div>
 
       <EmergencyQrModal

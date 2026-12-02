@@ -22,11 +22,6 @@ import {
   type Firestore,
 } from "firebase/firestore";
 
-import {
-  DEFAULT_DEMO_EMERGENCY_PROFILE,
-  DEMO_LAB_RESULT,
-  DEMO_RX_RESULT,
-} from "@/lib/samples";
 import type {
   BiomarkerPoint,
   EmergencyProfile,
@@ -54,6 +49,10 @@ export function isFirebaseConfigured(): boolean {
     process.env.NEXT_PUBLIC_FIREBASE_API_KEY?.trim() &&
       process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID?.trim()
   );
+}
+
+export function isDemoModeEnabled(): boolean {
+  return process.env.NEXT_PUBLIC_DEMO_MODE?.trim().toLowerCase() === "true";
 }
 
 let cachedServices: { app: FirebaseApp; auth: Auth; db: Firestore } | null = null;
@@ -107,6 +106,10 @@ export function subscribeCaregiverAuth(
 ): () => void {
   const services = getFirebaseServices();
   if (!services) {
+    if (!isDemoModeEnabled()) {
+      onUser(null);
+      return () => {};
+    }
     const active =
       typeof window !== "undefined" &&
       window.localStorage.getItem(LOCAL_DEMO_AUTH_KEY) !== "false";
@@ -132,9 +135,9 @@ export function subscribeCaregiverAuth(
 export async function signInWithGooglePopup(): Promise<CaregiverUser> {
   const services = getFirebaseServices();
   if (!services) {
-    window.localStorage.setItem(LOCAL_DEMO_AUTH_KEY, "true");
-    window.dispatchEvent(new Event(LOCAL_VAULT_EVENT));
-    return DEMO_CAREGIVER_USER;
+    throw new Error(
+      "Firebase Web configuration is missing in root .env (NEXT_PUBLIC_FIREBASE_*)."
+    );
   }
   const provider = new GoogleAuthProvider();
   const result = await signInWithPopup(services.auth, provider);
@@ -147,13 +150,9 @@ export async function signInWithEmailPassword(
 ): Promise<CaregiverUser> {
   const services = getFirebaseServices();
   if (!services) {
-    window.localStorage.setItem(LOCAL_DEMO_AUTH_KEY, "true");
-    window.dispatchEvent(new Event(LOCAL_VAULT_EVENT));
-    return {
-      ...DEMO_CAREGIVER_USER,
-      email: email || DEMO_CAREGIVER_USER.email,
-      displayName: email ? email.split("@")[0] : DEMO_CAREGIVER_USER.displayName,
-    };
+    throw new Error(
+      "Firebase Web configuration is missing in root .env (NEXT_PUBLIC_FIREBASE_*)."
+    );
   }
   const cred = await signInWithEmailAndPassword(services.auth, email, password);
   return toCaregiverUser(cred.user);
@@ -165,12 +164,9 @@ export async function signUpWithEmailPassword(
 ): Promise<CaregiverUser> {
   const services = getFirebaseServices();
   if (!services) {
-    window.localStorage.setItem(LOCAL_DEMO_AUTH_KEY, "true");
-    window.dispatchEvent(new Event(LOCAL_VAULT_EVENT));
-    return {
-      ...DEMO_CAREGIVER_USER,
-      email: email || DEMO_CAREGIVER_USER.email,
-    };
+    throw new Error(
+      "Firebase Web configuration is missing in root .env (NEXT_PUBLIC_FIREBASE_*)."
+    );
   }
   const cred = await createUserWithEmailAndPassword(
     services.auth,
@@ -183,7 +179,7 @@ export async function signUpWithEmailPassword(
 export async function signOutCaregiver(): Promise<void> {
   const services = getFirebaseServices();
   if (!services) {
-    window.localStorage.setItem(LOCAL_DEMO_AUTH_KEY, "false");
+    window.localStorage.removeItem(LOCAL_DEMO_AUTH_KEY);
     window.dispatchEvent(new Event(LOCAL_VAULT_EVENT));
     return;
   }
@@ -191,18 +187,10 @@ export async function signOutCaregiver(): Promise<void> {
 }
 
 function readLocalAudits(vaultId: string): PrescriptionAuditResult[] {
-  if (typeof window === "undefined") return [DEMO_RX_RESULT, DEMO_LAB_RESULT];
+  if (typeof window === "undefined") return [];
   const raw = window.localStorage.getItem(`${LOCAL_AUDITS_PREFIX}${vaultId}`);
   if (!raw) {
-    const initial =
-      vaultId === getDefaultVaultId() ? [DEMO_RX_RESULT, DEMO_LAB_RESULT] : [];
-    if (initial.length > 0) {
-      window.localStorage.setItem(
-        `${LOCAL_AUDITS_PREFIX}${vaultId}`,
-        JSON.stringify(initial)
-      );
-    }
-    return initial;
+    return [];
   }
   try {
     return JSON.parse(raw) as PrescriptionAuditResult[];
@@ -230,20 +218,16 @@ export async function saveAuditToVault(
   publishAuditToLocalVault(audit);
 
   const services = getFirebaseServices();
-  if (!services) return;
+  if (!services || !services.auth.currentUser) return;
 
-  try {
-    const rxRef = doc(
-      services.db,
-      "vaults",
-      audit.vault_id,
-      "prescriptions",
-      audit.audit_id
-    );
-    await setDoc(rxRef, audit);
-  } catch {
-    // Keep local demo cache intact if Firestore permissions require sign-in first
-  }
+  const rxRef = doc(
+    services.db,
+    "vaults",
+    audit.vault_id,
+    "prescriptions",
+    audit.audit_id
+  );
+  await setDoc(rxRef, audit);
 }
 
 export function subscribeToVaultPrescriptions(
@@ -252,7 +236,7 @@ export function subscribeToVaultPrescriptions(
   onError?: (err: Error) => void
 ): () => void {
   const services = getFirebaseServices();
-  if (!services) {
+  if (!services || !services.auth.currentUser) {
     onAudits(readLocalAudits(vaultId));
     const syncHandler = () => onAudits(readLocalAudits(vaultId));
     window.addEventListener("storage", syncHandler);
@@ -275,21 +259,21 @@ export function subscribeToVaultPrescriptions(
       const items = snapshot.docs.map(
         (snap) => snap.data() as PrescriptionAuditResult
       );
-      onAudits(items.length > 0 ? items : readLocalAudits(vaultId));
+      onAudits(items);
     },
     (err) => {
       onError?.(err);
-      onAudits(readLocalAudits(vaultId));
     }
   );
 }
 
 export function subscribeToVaultBiomarkers(
   vaultId: string,
-  onPoints: (points: BiomarkerPoint[]) => void
+  onPoints: (points: BiomarkerPoint[]) => void,
+  onError?: (err: Error) => void
 ): () => void {
   const services = getFirebaseServices();
-  if (!services) {
+  if (!services || !services.auth.currentUser) {
     const deriveLocalPoints = () =>
       readLocalAudits(vaultId).flatMap((a) => a.biomarkers);
     onPoints(deriveLocalPoints());
@@ -312,22 +296,24 @@ export function subscribeToVaultBiomarkers(
     (snapshot) => {
       onPoints(snapshot.docs.map((snap) => snap.data() as BiomarkerPoint));
     },
-    () => {
-      onPoints(readLocalAudits(vaultId).flatMap((a) => a.biomarkers));
+    (err) => {
+      onError?.(err);
     }
   );
 }
 
-export function readLocalEmergencyProfile(vaultId: string): EmergencyProfile {
-  if (typeof window === "undefined") return DEFAULT_DEMO_EMERGENCY_PROFILE;
+export function readLocalEmergencyProfile(
+  vaultId: string
+): EmergencyProfile | null {
+  if (typeof window === "undefined") return null;
   const raw = window.localStorage.getItem(`${LOCAL_PROFILE_PREFIX}${vaultId}`);
   if (!raw) {
-    return { ...DEFAULT_DEMO_EMERGENCY_PROFILE, vault_id: vaultId };
+    return null;
   }
   try {
     return JSON.parse(raw) as EmergencyProfile;
   } catch {
-    return { ...DEFAULT_DEMO_EMERGENCY_PROFILE, vault_id: vaultId };
+    return null;
   }
 }
 
@@ -342,10 +328,11 @@ export function saveLocalEmergencyProfile(profile: EmergencyProfile): void {
 
 export function subscribeToEmergencyProfile(
   vaultId: string,
-  onProfile: (profile: EmergencyProfile) => void
+  onProfile: (profile: EmergencyProfile | null) => void,
+  onError?: (err: Error) => void
 ): () => void {
   const services = getFirebaseServices();
-  if (!services) {
+  if (!services || !services.auth.currentUser) {
     onProfile(readLocalEmergencyProfile(vaultId));
     const syncHandler = () => onProfile(readLocalEmergencyProfile(vaultId));
     window.addEventListener("storage", syncHandler);
@@ -366,14 +353,10 @@ export function subscribeToEmergencyProfile(
   return onSnapshot(
     cardRef,
     (snap) => {
-      if (snap.exists()) {
-        onProfile(snap.data() as EmergencyProfile);
-      } else {
-        onProfile(readLocalEmergencyProfile(vaultId));
-      }
+      onProfile(snap.exists() ? (snap.data() as EmergencyProfile) : null);
     },
-    () => {
-      onProfile(readLocalEmergencyProfile(vaultId));
+    (err) => {
+      onError?.(err);
     }
   );
 }

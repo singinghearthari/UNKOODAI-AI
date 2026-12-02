@@ -23,7 +23,10 @@ firebase-app-check*.json
 *.keystore
 secrets/
 
-# Python / FastAPI / Google ADK
+# Firebase & Local Persistent Storage
+firebase-debug.log*
+.firebase/
+backend/data/
 __pycache__/
 *.py[cod]
 *$py.class

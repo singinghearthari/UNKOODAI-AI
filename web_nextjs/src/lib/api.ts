@@ -1,9 +1,11 @@
 import type {
+  BiomarkerPoint,
   DoctorBrief,
   DocumentSourceType,
   EmergencyProfile,
   LanguageCode,
   LiveTriageMessage,
+  MedicineItem,
   PrescriptionAuditResult,
 } from "@/types/unkooda";
 
@@ -11,16 +13,30 @@ export interface AgentStatusEvent {
   agent: string;
   status: string;
   message: string;
+  duration_ms?: number;
 }
 
 export interface BackendHealthResponse {
   status: string;
   service: string;
   agents: string[];
+  demo_mode?: boolean;
   gemini_configured: boolean;
+  gemini_model?: string;
   firestore_mode: string;
   max_upload_mb?: number;
   disclaimer: string;
+}
+
+export interface VaultStateSnapshot {
+  vault_id: string;
+  storage_mode: string;
+  profile: EmergencyProfile | null;
+  prescriptions: PrescriptionAuditResult[];
+  biomarkers: BiomarkerPoint[];
+  active_medications?: MedicineItem[];
+  active_medication_labels?: string[];
+  updated_at?: string | null;
 }
 
 export class BilingualApiError extends Error {
@@ -72,21 +88,39 @@ async function fetchWithTimeout(
   } catch (err) {
     if (err instanceof Error && err.name === "AbortError") {
       throw new BilingualApiError(
-        "Request timed out while waiting for UNKOODA AI backend. Please retry or switch to Demo Mode.",
-        "சர்வர் பதில் அளிக்க நேரம் முடிந்தது. மீண்டும் முயற்சிக்கவும் அல்லது டெமோ முறையை இயக்கவும்.",
+        `Request timed out waiting for UNKOODA AI backend (${getApiBaseUrl()}).`,
+        "சர்வர் பதில் அளிக்க நேரம் முடிந்தது. மீண்டும் முயற்சிக்கவும்.",
         504
       );
     }
     throw new BilingualApiError(
-      "Cannot reach UNKOODA AI backend. Verify FastAPI is running or enable Demo Mode.",
-      "UNKOODA AI சர்வரை இணைக்க முடியவில்லை. டெமோ முறையைப் பயன்படுத்தலாம்."
+      `Cannot reach UNKOODA AI backend at ${getApiBaseUrl()}. Verify the FastAPI server is running.`,
+      "UNKOODA AI சர்வரை இணைக்க முடியவில்லை. FastAPI சர்வர் இயங்குகிறதா எனச் சரிபார்க்கவும்."
     );
   } finally {
     clearTimeout(timer);
   }
 }
 
+function extractDetailMessage(bodyText: string): string {
+  const trimmed = bodyText.trim();
+  if (!trimmed) return "Server error";
+  try {
+    const parsed = JSON.parse(trimmed) as { detail?: unknown; message?: unknown };
+    if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+      return parsed.detail.trim();
+    }
+    if (typeof parsed.message === "string" && parsed.message.trim()) {
+      return parsed.message.trim();
+    }
+  } catch {
+    // Plain-text error payload
+  }
+  return trimmed;
+}
+
 function mapHttpFailure(status: number, bodyText: string): BilingualApiError {
+  const detail = extractDetailMessage(bodyText);
   if (status === 413) {
     return new BilingualApiError(
       "File exceeds the 10 MB upload limit.",
@@ -101,6 +135,13 @@ function mapHttpFailure(status: number, bodyText: string): BilingualApiError {
       415
     );
   }
+  if (status === 422) {
+    return new BilingualApiError(
+      `Validation / Configuration Error (422): ${detail}`,
+      `கட்டமைப்பு அல்லது சரிபார்ப்பு பிழை (422): ${detail}`,
+      422
+    );
+  }
   if (status === 429) {
     return new BilingualApiError(
       "Rate limit reached. Please wait a few seconds and retry.",
@@ -110,14 +151,14 @@ function mapHttpFailure(status: number, bodyText: string): BilingualApiError {
   }
   if (status === 504) {
     return new BilingualApiError(
-      "Gemini analysis timed out. Please retry or switch to Demo Mode.",
+      `Gemini analysis timed out (504): ${detail}`,
       "Gemini பகுப்பாய்வு நேரம் முடிந்தது. மீண்டும் முயற்சிக்கவும்.",
       504
     );
   }
   return new BilingualApiError(
-    `Request failed (${status}): ${bodyText || "Server error"}`,
-    `சேவை பிழை (${status}). மீண்டும் முயற்சிக்கவும்.`,
+    `Backend / Gemini API failed (${status}): ${detail}`,
+    `சேவை / Gemini API பிழை (${status}): ${detail}`,
     status
   );
 }
@@ -132,6 +173,21 @@ export async function checkBackendHealth(): Promise<BackendHealthResponse> {
     throw mapHttpFailure(res.status, await res.text());
   }
   return (await res.json()) as BackendHealthResponse;
+}
+
+export async function fetchVaultState(
+  vaultId: string,
+  days = 180
+): Promise<VaultStateSnapshot> {
+  const res = await fetchWithTimeout(
+    `${getApiBaseUrl()}/api/v1/vault/${encodeURIComponent(vaultId)}?days=${days}`,
+    { method: "GET", cache: "no-store" },
+    8000
+  );
+  if (!res.ok) {
+    throw mapHttpFailure(res.status, await res.text());
+  }
+  return (await res.json()) as VaultStateSnapshot;
 }
 
 export async function fetchVaultPrescriptions(
@@ -344,14 +400,23 @@ export function createLiveTriageSocket(params: {
   )}&lang=${encodeURIComponent(params.lang)}`;
 
   const socket = new WebSocket(wsUrl);
+  let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
 
   socket.onopen = () => {
+    keepaliveTimer = setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "ping" }));
+      }
+    }, 15000);
     params.onOpen?.();
   };
 
   socket.onmessage = (event: MessageEvent) => {
     try {
       const parsed = JSON.parse(String(event.data)) as LiveTriageMessage;
+      if (parsed.type === "pong" || parsed.text === "keepalive") {
+        return;
+      }
       params.onMessage(parsed);
     } catch {
       // Ignore malformed non-JSON control messages
@@ -363,6 +428,7 @@ export function createLiveTriageSocket(params: {
   };
 
   socket.onclose = (ev) => {
+    if (keepaliveTimer) clearInterval(keepaliveTimer);
     params.onClose?.(ev);
   };
 
@@ -421,6 +487,7 @@ export function createLiveTriageSocket(params: {
       }
     },
     close: () => {
+      if (keepaliveTimer) clearInterval(keepaliveTimer);
       if (
         socket.readyState === WebSocket.OPEN ||
         socket.readyState === WebSocket.CONNECTING
@@ -429,4 +496,32 @@ export function createLiveTriageSocket(params: {
       }
     },
   };
+}
+
+export async function analyzeLiveFrameHttp(params: {
+  vaultId: string;
+  lang: LanguageCode;
+  imageBase64?: string;
+  mimeType?: string;
+  text?: string;
+}): Promise<LiveTriageMessage> {
+  const res = await fetchWithTimeout(
+    `${getApiBaseUrl()}/api/v1/live-triage/frame`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        vault_id: params.vaultId,
+        language: params.lang,
+        image_base64: params.imageBase64,
+        mime_type: params.mimeType ?? "image/jpeg",
+        text: params.text,
+      }),
+    },
+    25000
+  );
+  if (!res.ok) {
+    throw mapHttpFailure(res.status, await res.text());
+  }
+  return (await res.json()) as LiveTriageMessage;
 }

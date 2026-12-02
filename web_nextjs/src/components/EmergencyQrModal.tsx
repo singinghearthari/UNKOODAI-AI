@@ -7,7 +7,7 @@ import { ExternalLink, Phone, ShieldAlert, X } from "lucide-react";
 import type { EmergencyProfile } from "@/types/unkooda";
 
 interface EmergencyQrModalProps {
-  profile: EmergencyProfile;
+  profile: EmergencyProfile | null;
   open: boolean;
   onClose: () => void;
 }
@@ -19,7 +19,36 @@ export function EmergencyQrModal({
 }: EmergencyQrModalProps) {
   if (!open) return null;
 
-  const token = profile.public_token || "unkooda-demo-emergency-token";
+  if (!profile) {
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-base font-bold text-slate-900">
+              Emergency Medical ID
+            </h2>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <p className="text-xs leading-relaxed text-slate-600">
+            No Emergency Medical Profile is saved in this vault yet. Save an
+            emergency profile via{" "}
+            <code className="rounded bg-slate-100 px-1 py-0.5">
+              POST /api/v1/emergency/profile
+            </code>{" "}
+            or the Flutter mobile app to generate a verifiable QR medical pass.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const token = profile.public_token || profile.vault_id;
   const origin =
     typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
   const verificationUrl = `${origin}/emergency/${encodeURIComponent(token)}`;

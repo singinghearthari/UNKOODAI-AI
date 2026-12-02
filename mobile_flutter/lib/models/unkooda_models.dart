@@ -680,6 +680,8 @@ class PrescriptionAuditResult {
     required this.doctorBriefEn,
     this.patientQuestionsEn = const [],
     this.patientQuestionsTa = const [],
+    this.durationMs = 0,
+    this.agentTimings = const {},
     this.disclaimer = clinicalSafetyDisclaimer,
   });
 
@@ -700,6 +702,8 @@ class PrescriptionAuditResult {
   final String doctorBriefEn;
   final List<String> patientQuestionsEn;
   final List<String> patientQuestionsTa;
+  final int durationMs;
+  final Map<String, int> agentTimings;
   final String disclaimer;
 
   factory PrescriptionAuditResult.fromJson(Map<String, dynamic> json) {
@@ -709,6 +713,10 @@ class PrescriptionAuditResult {
     final rawBiomarkers = (json['biomarkers'] as List<dynamic>?) ?? const [];
     final rawTrends =
         (json['biomarker_trends'] as List<dynamic>?) ?? const [];
+    final rawTimings = _asMap(json['agent_timings']);
+    final parsedTimings = rawTimings.map(
+      (k, v) => MapEntry(k, (v is num) ? v.toInt() : int.tryParse('$v') ?? 0),
+    );
     return PrescriptionAuditResult(
       auditId: json['audit_id'] as String,
       vaultId: json['vault_id'] as String,
@@ -741,6 +749,8 @@ class PrescriptionAuditResult {
       doctorBriefEn: json['doctor_brief_en'] as String,
       patientQuestionsEn: _asStringList(json['patient_questions_en']),
       patientQuestionsTa: _asStringList(json['patient_questions_ta']),
+      durationMs: (json['duration_ms'] as num?)?.toInt() ?? 0,
+      agentTimings: parsedTimings,
       disclaimer:
           (json['disclaimer'] as String?) ?? clinicalSafetyDisclaimer,
     );
@@ -764,6 +774,8 @@ class PrescriptionAuditResult {
         'doctor_brief_en': doctorBriefEn,
         'patient_questions_en': patientQuestionsEn,
         'patient_questions_ta': patientQuestionsTa,
+        'duration_ms': durationMs,
+        'agent_timings': agentTimings,
         'disclaimer': disclaimer,
       };
 }
@@ -775,6 +787,8 @@ class LiveTriageMessage {
     required this.timestamp,
     required this.direction,
     required this.messageType,
+    this.type,
+    this.state,
     this.language = LanguageCode.ta,
     this.text,
     this.audioBase64,
@@ -793,6 +807,8 @@ class LiveTriageMessage {
   final String timestamp;
   final MessageDirection direction;
   final LiveTriageMessageType messageType;
+  final String? type;
+  final String? state;
   final LanguageCode language;
   final String? text;
   final String? audioBase64;
@@ -814,6 +830,8 @@ class LiveTriageMessage {
       direction: MessageDirection.fromJson(json['direction'] as String),
       messageType:
           LiveTriageMessageType.fromJson(json['message_type'] as String),
+      type: json['type'] as String?,
+      state: json['state'] as String?,
       language: json['language'] != null
           ? LanguageCode.fromJson(json['language'] as String)
           : LanguageCode.ta,
@@ -837,6 +855,8 @@ class LiveTriageMessage {
         'timestamp': timestamp,
         'direction': direction.toJson(),
         'message_type': messageType.toJson(),
+        'type': type,
+        'state': state,
         'language': language.toJson(),
         'text': text,
         'audio_base64': audioBase64,

@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import 'package:unkooda_ai/models/unkooda_models.dart';
 import 'package:unkooda_ai/services/api_service.dart';
@@ -109,8 +111,18 @@ void main() {
         'disclaimer': clinicalSafetyDisclaimer,
       };
 
-      final parsed = PrescriptionAuditResult.fromJson(sampleJson);
+      final parsed = PrescriptionAuditResult.fromJson({
+        ...sampleJson,
+        'duration_ms': 3180,
+        'agent_timings': {
+          'rx_auditor': 1200,
+          'analytics_agent': 1520,
+          'vernacular_agent': 980,
+        },
+      });
       expect(parsed.auditId, 'audit-test-001');
+      expect(parsed.durationMs, 3180);
+      expect(parsed.agentTimings['rx_auditor'], 1200);
       expect(parsed.medicines.single.slots, [ScheduleSlot.afternoon]);
       expect(parsed.genericSavings.single.brandedMonthlyInr, 310.0);
       expect(parsed.biomarkerTrends.single.trendDirection, TrendDirection.improving);
@@ -199,10 +211,67 @@ void main() {
         isFalse,
       );
 
+      final api = ApiService();
+      expect(api.baseUrl, 'http://10.0.2.2:8000');
+      expect(api.wsBaseUrl, 'ws://10.0.2.2:8000');
+
+      final vaultSnap = VaultSnapshot.fromJson(const <String, dynamic>{
+        'vault_id': 'demo-family-vault',
+        'storage_mode': 'local_json',
+        'profile': null,
+        'prescriptions': <dynamic>[],
+        'biomarkers': <dynamic>[],
+      });
+      expect(vaultSnap.vaultId, 'demo-family-vault');
+      expect(vaultSnap.storageMode, 'local_json');
+
       final vault = VaultSyncService(enableFirebase: false);
       expect(vault.demoMode, isFalse);
+      expect(vault.audits, isEmpty);
+      expect(vault.emergencyProfile, isNull);
       vault.toggleDemoMode();
       expect(vault.demoMode, isTrue);
+    });
+
+    test('Smart backend discovery selects first healthy host and HTTP frame fallback parses', () async {
+      final mockHttp = MockClient((request) async {
+        if (request.url.toString() == 'http://localhost:8000/health') {
+          return http.Response('{"status": "ok"}', 200);
+        }
+        if (request.url.toString() == 'http://localhost:8000/api/v1/live-triage/frame') {
+          return http.Response(
+            jsonEncode({
+              'message_id': 'fb-1',
+              'vault_id': 'demo-family-vault',
+              'timestamp': '2026-12-02T15:00:00Z',
+              'direction': 'SERVER_TO_CLIENT',
+              'message_type': 'TRIAGE_RESPONSE',
+              'type': 'triage',
+              'state': 'fallback_multimodal',
+              'language': 'en',
+              'text': 'Telma 40 detected.',
+              'detected_medicine': 'Telma 40',
+              'alerts': <dynamic>[],
+              'is_final': true,
+            }),
+            200,
+          );
+        }
+        return http.Response('unreachable', 503);
+      });
+
+      final api = ApiService(httpClient: mockHttp);
+      final discovered = await api.discoverBackend();
+      expect(discovered, 'http://localhost:8000');
+      expect(api.wsBaseUrl, 'ws://localhost:8000');
+
+      final msg = await api.analyzeLiveFrameHttp(
+        vaultId: 'demo-family-vault',
+        lang: LanguageCode.en,
+        text: 'Check Telma',
+      );
+      expect(msg.detectedMedicine, 'Telma 40');
+      expect(msg.state, 'fallback_multimodal');
     });
   });
 }

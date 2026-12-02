@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from google.adk.agents import ParallelAgent, SequentialAgent
 
@@ -21,6 +24,7 @@ from app.agents.orchestrator import (
 from app.agents.rx_auditor import (
     create_rx_auditor_agent,
     detect_clinical_conflicts,
+    parse_rx_audit_output,
     parse_schedule_slots,
 )
 from app.agents.vernacular import (
@@ -139,6 +143,25 @@ def test_analytics_savings_math_and_biomarker_trends() -> None:
     parsed = parse_analytics_output({"generic_savings": [c.model_dump() for c in normalized]})
     assert any(a.category == "EXPIRY_RECALL" and a.severity == "HIGH" for a in parsed.recall_alerts)
 
+    # Live mode must NOT fabricate Jan Aushadhi fallback savings when analytics_output is empty
+    med_sample = MedicineItem(
+        brand_name="Augmentin 625",
+        generic_salt="Amoxicillin 500mg + Clavulanic Acid",
+        dosage="1 tablet",
+        schedule_code="1-0-1",
+        slots=["Morning", "Night"],
+        meal_instruction="After Food",
+        duration_days=5,
+        tamil_instruction="காலை இரவு 1 மாத்திரை.",
+        english_instruction="1 tablet twice daily.",
+    )
+    live_empty = parse_analytics_output({}, medicines=[med_sample], allow_fallback=False)
+    assert live_empty.generic_savings == []
+    assert live_empty.total_monthly_savings_inr == 0.0
+
+    with pytest.raises(ValueError, match="rx_auditor"):
+        parse_rx_audit_output(None, strict=True)
+
     # Multi-visit biomarker trends
     points = [
         BiomarkerPoint(
@@ -241,7 +264,7 @@ def test_vernacular_tts_fallback_ics_and_doctor_brief() -> None:
     assert brief.disclaimer == CLINICAL_SAFETY_DISCLAIMER
 
 
-def test_adk_agent_composition_and_mocked_parallel_orchestration() -> None:
+def test_adk_agent_composition_and_mocked_parallel_orchestration(tmp_path: Path) -> None:
     from google.adk.events import Event, EventActions
 
     cfg = Settings(_env_file=None, google_api_key="mock-key", cloud_tts_enabled=False)
@@ -335,7 +358,13 @@ def test_adk_agent_composition_and_mocked_parallel_orchestration() -> None:
                 ),
             )
 
-    sync = FirestoreSyncService(settings=Settings(_env_file=None, google_api_key=""))
+    sync = FirestoreSyncService(
+        settings=Settings(
+            _env_file=None,
+            google_api_key="",
+            local_vault_store_path=str(tmp_path / "vaults.json"),
+        )
+    )
     progress_events: list[dict] = []
 
     async def capture_progress(ev: dict) -> None:

@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import 'package:unkooda_ai/models/unkooda_models.dart';
-import 'package:unkooda_ai/screens/clinical_widgets.dart';
 import 'package:unkooda_ai/screens/emergency_qr_screen.dart';
 import 'package:unkooda_ai/screens/live_camera_screen.dart';
 import 'package:unkooda_ai/screens/scan_upload_screen.dart';
@@ -10,16 +9,23 @@ import 'package:unkooda_ai/screens/schedule_screen.dart';
 import 'package:unkooda_ai/services/api_service.dart';
 import 'package:unkooda_ai/services/audio_reminder_service.dart';
 import 'package:unkooda_ai/services/vault_sync_service.dart';
+import 'package:unkooda_ai/theme/app_theme.dart';
+import 'package:unkooda_ai/screens/clinical_widgets.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   final vaultSync = VaultSyncService();
-  vaultSync.initialize();
+  final apiService = ApiService();
+
+  vaultSync.initialize().then((_) async {
+    await apiService.discoverBackend();
+    await vaultSync.syncFromBackend(apiService);
+  });
 
   runApp(
     UnkoodaApp(
       vaultSyncService: vaultSync,
-      apiService: ApiService(),
+      apiService: apiService,
       audioReminderService: AudioReminderService(),
     ),
   );
@@ -50,14 +56,7 @@ class UnkoodaApp extends StatelessWidget {
       child: MaterialApp(
         title: 'UNKOODA AI — "With You" in Every Dose',
         debugShowCheckedModeBanner: false,
-        theme: ThemeData(
-          useMaterial3: true,
-          colorScheme: ColorScheme.fromSeed(
-            seedColor: const Color(0xFF0F766E),
-            surface: const Color(0xFFF8FAFC),
-          ),
-          scaffoldBackgroundColor: const Color(0xFFF8FAFC),
-        ),
+        theme: UnkoodaTheme.lightTheme,
         home: UnkoodaHomeShell(autoInitCamera: autoInitCamera),
       ),
     );
@@ -101,9 +100,6 @@ class _UnkoodaHomeShellState extends State<UnkoodaHomeShell> {
 
     return Scaffold(
       appBar: AppBar(
-        backgroundColor: Colors.white,
-        surfaceTintColor: Colors.white,
-        elevation: 0,
         title: Row(
           children: [
             const UnkoodaLogo(size: 36),
@@ -117,7 +113,8 @@ class _UnkoodaHomeShellState extends State<UnkoodaHomeShell> {
                     style: TextStyle(
                       fontSize: 17,
                       fontWeight: FontWeight.w900,
-                      color: Color(0xFF0F172A),
+                      letterSpacing: -0.2,
+                      color: UnkoodaColors.deepSlate,
                     ),
                   ),
                   Text(
@@ -128,7 +125,7 @@ class _UnkoodaHomeShellState extends State<UnkoodaHomeShell> {
                     style: const TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
-                      color: Color(0xFF0F766E),
+                      color: UnkoodaColors.deepTeal,
                     ),
                   ),
                 ],
@@ -139,21 +136,31 @@ class _UnkoodaHomeShellState extends State<UnkoodaHomeShell> {
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 6),
-            child: ActionChip(
-              label: Text(
-                vault.demoMode ? 'Demo' : 'Live',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.bold,
-                  color: vault.demoMode
-                      ? const Color(0xFF92400E)
-                      : const Color(0xFF065F46),
-                ),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: UnkoodaColors.emeraldSoft,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: const Color(0xFFA7F3D0)),
               ),
-              backgroundColor: vault.demoMode
-                  ? const Color(0xFFFEF3C7)
-                  : const Color(0xFFD1FAE5),
-              onPressed: vault.toggleDemoMode,
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CircleAvatar(
+                    radius: 3.5,
+                    backgroundColor: UnkoodaColors.emeraldSuccess,
+                  ),
+                  SizedBox(width: 5),
+                  Text(
+                    'Live AI',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF065F46),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
           Padding(
@@ -162,16 +169,17 @@ class _UnkoodaHomeShellState extends State<UnkoodaHomeShell> {
               avatar: const Icon(
                 Icons.translate,
                 size: 16,
-                color: Color(0xFF0F766E),
+                color: UnkoodaColors.deepTeal,
               ),
               label: Text(
                 isTamil ? 'தமிழ்' : 'EN',
                 style: const TextStyle(
                   fontWeight: FontWeight.bold,
-                  color: Color(0xFF0F172A),
+                  color: UnkoodaColors.deepSlate,
                 ),
               ),
-              backgroundColor: const Color(0xFFF0FDFA),
+              backgroundColor: UnkoodaColors.softMint,
+              side: const BorderSide(color: UnkoodaColors.mintBorder),
               onPressed: vault.toggleLanguage,
             ),
           ),
@@ -184,33 +192,31 @@ class _UnkoodaHomeShellState extends State<UnkoodaHomeShell> {
       bottomNavigationBar: NavigationBar(
         selectedIndex: _currentIndex,
         onDestinationSelected: (idx) => setState(() => _currentIndex = idx),
-        backgroundColor: Colors.white,
-        indicatorColor: const Color(0xFFCCFBF1),
         destinations: [
           NavigationDestination(
             icon: const Icon(Icons.videocam_outlined),
-            selectedIcon: const Icon(Icons.videocam, color: Color(0xFF0F766E)),
+            selectedIcon:
+                const Icon(Icons.videocam, color: UnkoodaColors.deepTeal),
             label: isTamil ? 'நேரடி' : 'Live Triage',
           ),
           NavigationDestination(
             icon: const Icon(Icons.document_scanner_outlined),
             selectedIcon: const Icon(
               Icons.document_scanner,
-              color: Color(0xFF0F766E),
+              color: UnkoodaColors.deepTeal,
             ),
             label: isTamil ? 'ஸ்கேன்' : 'Scan Rx',
           ),
           NavigationDestination(
             icon: const Icon(Icons.medication_outlined),
-            selectedIcon: const Icon(
-              Icons.medication,
-              color: Color(0xFF0F766E),
-            ),
+            selectedIcon:
+                const Icon(Icons.medication, color: UnkoodaColors.deepTeal),
             label: isTamil ? 'அட்டவணை' : 'Schedule',
           ),
           NavigationDestination(
             icon: const Icon(Icons.qr_code_2_outlined),
-            selectedIcon: const Icon(Icons.qr_code_2, color: Color(0xFFB91C1C)),
+            selectedIcon:
+                const Icon(Icons.qr_code_2, color: UnkoodaColors.coralAlert),
             label: isTamil ? 'அவசர QR' : 'Emergency',
           ),
         ],

@@ -235,7 +235,7 @@ def build_ics_calendar(
     return "\r\n".join(lines) + "\r\n"
 
 
-def parse_vernacular_output(raw: Any) -> VernacularOutput:
+def parse_vernacular_output(raw: Any, *, strict: bool = False) -> VernacularOutput:
     """Validate ADK vernacular output into a VernacularOutput model."""
     if isinstance(raw, VernacularOutput):
         return raw
@@ -250,8 +250,12 @@ def parse_vernacular_output(raw: Any) -> VernacularOutput:
             candidate = brace.group(1) if brace else "{}"
         try:
             return VernacularOutput.model_validate_json(candidate)
-        except Exception:
+        except Exception as exc:
+            if strict:
+                raise ValueError(f"vernacular_agent returned invalid JSON output: {exc}") from exc
             return VernacularOutput(summary_en=stripped, doctor_brief_en=stripped)
+    if strict:
+        raise ValueError("vernacular_agent produced no structured output.")
     return VernacularOutput()
 
 
